@@ -19,7 +19,7 @@ pub fn one_transfer(lines: &[Line], start: (f64, f64), end: (f64, f64)) -> Optio
         let d = crate::distance(target.0, target.1, stop.lat, stop.lon);
         (d <= 800.0 && !stop.name.is_empty()).then_some(d)
     };
-    let key = |stop: &Stop| (stop.lat.to_bits(), stop.lon.to_bits());
+    const MAX_TRANSFER_METERS: f64 = 150.0;
     for (line_id, line) in lines.iter().enumerate() {
         let mut board: Option<(f64, usize)> = None;
         for (i, stop) in line.stops.iter().enumerate() {
@@ -27,7 +27,7 @@ pub fn one_transfer(lines: &[Line], start: (f64, f64), end: (f64, f64)) -> Optio
                 && !stop.name.is_empty()
             {
                 arrivals
-                    .entry(key(stop))
+                    .entry(stop.name.as_str())
                     .or_default()
                     .push((distance, line_id, j, i));
             }
@@ -47,12 +47,17 @@ pub fn one_transfer(lines: &[Line], start: (f64, f64), end: (f64, f64)) -> Optio
                 && !stop.name.is_empty()
             {
                 for &(approach, first, board, transfer) in
-                    arrivals.get(&key(stop)).into_iter().flatten()
+                    arrivals.get(stop.name.as_str()).into_iter().flatten()
                 {
                     if first == line_id {
                         continue;
                     }
-                    let score = (approach + distance, transfer - board + j - i);
+                    let previous = &lines[first].stops[transfer];
+                    let gap = crate::distance(previous.lat, previous.lon, stop.lat, stop.lon);
+                    if gap > MAX_TRANSFER_METERS {
+                        continue;
+                    }
+                    let score = (approach + distance + gap, transfer - board + j - i);
                     if best.is_none_or(|(old, ..)| score < old) {
                         best = Some((score, first, board, transfer, line_id, i, j));
                     }
@@ -231,7 +236,7 @@ mod tests {
             },
             Line {
                 reference: "B".into(),
-                stops: vec![stop("Change", 9.1), stop("End", 9.2)],
+                stops: vec![stop("Change", 9.101), stop("End", 9.2)],
             },
         ];
         let route = one_transfer(&lines, (53.0, 9.0), (53.0, 9.2)).unwrap();
