@@ -72,8 +72,11 @@ pub fn one_transfer(lines: &[Line], start: (f64, f64), end: (f64, f64)) -> Optio
     }
     let (_, first, board, transfer, second, change, exit) = best?;
     let (a, b) = (&lines[first], &lines[second]);
+    let from = &a.stops[transfer];
+    let to = &b.stops[change];
+    let gap = crate::distance(from.lat, from.lon, to.lat, to.lon);
     Some(format!(
-        "Line {} towards {}: board at {}, alight at {}. Transfer to line {} towards {} at {}, alight at {}. Service times not checked.",
+        "Line {} towards {}: board at {}, alight at {}. Transfer to line {} towards {} at {}, alight at {}. Transfer gap: {gap:.0} m straight-line. Service times not checked.",
         a.reference,
         a.stops.last()?.name,
         a.stops[board].name,
@@ -241,6 +244,10 @@ mod tests {
         ];
         let route = one_transfer(&lines, (53.0, 9.0), (53.0, 9.2)).unwrap();
         assert!(route.contains("Transfer to line B"), "{route}");
+        assert!(
+            route.contains("Transfer gap: 67 m straight-line"),
+            "{route}"
+        );
         assert!(one_transfer(&lines, (53.0, 9.2), (53.0, 9.0)).is_none());
     }
 
