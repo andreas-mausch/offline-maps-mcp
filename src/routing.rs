@@ -63,59 +63,64 @@ pub fn inspect(
     let mut roads = 0;
     let mut restrictions = 0;
     let end = start + size;
-    let mut records = Vec::new();
+    let mut rule_refs = Vec::new();
+    let mut roots = Vec::new();
     input.seek(SeekFrom::Start(start))?;
     while let Some((field, value)) = next(input, end, None)? {
         if let Field::Block(pos, size) = value {
-            if field == field::INDEX_RULE {
-                records.push(bytes(input, size)?);
+            match field {
+                field::INDEX_RULE => rule_refs.push((pos, size)),
+                field::INDEX_ROOT_BOX => roots.push(pos..pos + size),
+                field::INDEX_ENCODED_BLOCK if graph.profile.is_none() => {
+                    blocks += 1;
+                    restrictions += count_restrictions(&bytes(input, size)?)?;
+                }
+                _ => {}
             }
             input.seek(SeekFrom::Start(pos + size))?;
         }
     }
-    let rules = read_rules(&records)?;
-    input.seek(SeekFrom::Start(start))?;
-    while let Some((field, value)) = next(input, end, None)? {
-        let Field::Block(pos, size) = value else {
-            continue;
-        };
-        match field {
-            field::INDEX_ENCODED_BLOCK if graph.profile.is_none() => {
-                blocks += 1;
-                restrictions += count_restrictions(&bytes(input, size)?)?;
-            }
-            field::INDEX_ROOT_BOX => {
-                tree(
-                    input,
-                    pos..pos + size,
-                    end,
-                    Bounds::default(),
-                    0,
-                    area,
-                    &mut |input, block| {
-                        if let Some((lo, hi)) = area {
-                            let b = block.bounds;
-                            if b.left - 16 > i64::from(hi.0)
-                                || b.right + 16 < i64::from(lo.0)
-                                || b.top - 16 > i64::from(hi.1)
-                                || b.bottom + 16 < i64::from(lo.1)
-                            {
-                                return Ok(());
-                            }
-                        }
-                        roads += decode_block(
-                            &block.read(input, end)?,
-                            (block.bounds.left, block.bounds.top),
-                            &rules,
-                            graph,
-                        )?;
-                        Ok(())
-                    },
+    // Read the rule table only when a routing block needs decoding.
+    let records = std::cell::OnceCell::new();
+    let mut rules = None;
+    for root in roots {
+        input.seek(SeekFrom::Start(root.start))?;
+        tree(
+            input,
+            root,
+            end,
+            Bounds::default(),
+            0,
+            area,
+            &mut |input, block| {
+                if let Some((lo, hi)) = area {
+                    let b = block.bounds;
+                    if b.left - 16 > i64::from(hi.0)
+                        || b.right + 16 < i64::from(lo.0)
+                        || b.top - 16 > i64::from(hi.1)
+                        || b.bottom + 16 < i64::from(lo.1)
+                    {
+                        return Ok(());
+                    }
+                }
+                if rules.is_none() {
+                    let mut loaded = Vec::with_capacity(rule_refs.len());
+                    for &(pos, size) in &rule_refs {
+                        input.seek(SeekFrom::Start(pos))?;
+                        loaded.push(bytes(input, size)?);
+                    }
+                    let records = records.get_or_init(|| loaded);
+                    rules = Some(read_rules(records)?);
+                }
+                roads += decode_block(
+                    &block.read(input, end)?,
+                    (block.bounds.left, block.bounds.top),
+                    rules.as_ref().unwrap(),
+                    graph,
                 )?;
-            }
-            _ => {}
-        }
-        input.seek(SeekFrom::Start(pos + size))?;
+                Ok(())
+            },
+        )?;
     }
     Ok((blocks, roads, restrictions))
 }
