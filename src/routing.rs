@@ -199,17 +199,9 @@ pub struct Graphs {
 }
 
 impl Graphs {
-    pub fn restrict(&mut self, (lo, hi): (Point, Point)) {
+    pub fn restrict(&mut self, area: (Point, Point)) {
         for graph in [&mut self.car, &mut self.bicycle, &mut self.foot] {
-            let inside = |p: Point| (lo.0..=hi.0).contains(&p.0) && (lo.1..=hi.1).contains(&p.1);
-            graph.edges.retain(|&source, edges| {
-                if inside(source) {
-                    return true;
-                }
-                edges.retain(|edge| inside(edge.to));
-                !edges.is_empty()
-            });
-            graph.edges.shrink_to_fit();
+            graph.area = Some(area);
         }
     }
     pub fn into_graph(self, profile: Profile) -> Graph {
@@ -302,6 +294,7 @@ fn allows_car(highway: &str, access: [Option<&str>; 4]) -> bool {
 
 #[derive(Default)]
 pub struct Graph {
+    area: Option<(Point, Point)>,
     metadata_types: Option<std::collections::BTreeSet<Arc<str>>>,
     edges: HashMap<Point, Vec<Edge>>,
     sources: Vec<Point>,
@@ -741,7 +734,13 @@ impl Graph {
         }
         for pair in points.windows(2) {
             let (a, b) = (pair[0], pair[1]);
-            if a == b {
+            if a == b
+                || self.area.is_some_and(|(lo, hi)| {
+                    let inside =
+                        |p: Point| (lo.0..=hi.0).contains(&p.0) && (lo.1..=hi.1).contains(&p.1);
+                    !inside(a) && !inside(b)
+                })
+            {
                 continue;
             }
             if oneway != "-1" {

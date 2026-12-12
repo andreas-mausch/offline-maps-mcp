@@ -215,6 +215,7 @@ impl MapServer {
         area: (routing::Point, routing::Point),
     ) -> anyhow::Result<routing::Graph> {
         let mut graphs = routing::Graphs::for_profile(profile);
+        graphs.restrict(area);
         for map in &self.maps {
             for &(_, offset, size) in map.sections.iter().filter(|s| s.0 == 9) {
                 routing::inspect(
@@ -226,7 +227,6 @@ impl MapServer {
                 )?;
             }
         }
-        graphs.restrict(area);
         graphs.index_vertices();
         Ok(graphs.into_graph(profile))
     }
