@@ -1,8 +1,30 @@
 # geo-osm-obf-mcp
 
-Offline Rust MCP server over stdio. `list_maps` lists the loaded maps.
-`search_pois` matches a name or exact subtype, and `nearby_pois` finds
-POIs of a given subtype within a radius, nearest first.
+**This is an experiment, not a production navigation system.**
+
+## Goal
+
+This project explores how much an MCP client can do with local OsmAnd
+`.obf` files alone: find addresses and nearby places, look up addresses
+from coordinates, read Wikipedia articles, and plan routes. The server
+is written in Rust, communicates over stdio, and does not need network
+access or an external maps API at runtime.
+
+## Current status
+
+- Map inventory, address search, reverse geocoding, POI and radius
+  searches, and Wikipedia lookup work with the Hamburg OBF files.
+  Article text requires the separate wiki map.
+- One `route` tool supports `car`, `bicycle`, `foot`, and `transit`.
+  Road routing uses basic access rules and does not enforce turn
+  restrictions. Do not rely on it for navigation.
+- Transit routing finds direct trips and trips with multiple transfers
+  from the mapped stop sequences. It does not check service times or
+  verify walking paths between stops. GTFS import is not implemented.
+
+The server has been exercised through OpenCode with the Hamburg maps.
+Hamburg is the integration test case, not a guarantee of coverage or
+correctness for other regions.
 
 ## Run with a local map
 
