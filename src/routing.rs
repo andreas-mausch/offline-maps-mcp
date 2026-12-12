@@ -82,7 +82,18 @@ pub fn inspect(
                 restrictions += count_restrictions(&bytes(input, size)?)?;
             }
             field::INDEX_ROOT_BOX => {
-                roads += tree(input, pos..pos + size, end, (0, 0), 0, &rules, graph)?
+                tree(
+                    input,
+                    pos..pos + size,
+                    end,
+                    (0, 0),
+                    0,
+                    &mut |input, block| {
+                        roads +=
+                            decode_block(&block.read(input, end)?, block.origin, &rules, graph)?;
+                        Ok(())
+                    },
+                )?;
             }
             _ => {}
         }
@@ -631,15 +642,29 @@ fn directions(
     steps
 }
 
-fn tree(
-    input: &mut (impl Read + Seek),
+struct DataBlockRef {
+    offset: u64,
+    origin: (i64, i64),
+}
+
+impl DataBlockRef {
+    fn read(&self, input: &mut (impl Read + Seek), end: u64) -> Result<Vec<u8>> {
+        input.seek(SeekFrom::Start(self.offset))?;
+        let size = crate::obf::varint(input)?;
+        let pos = input.stream_position()?;
+        ensure!(pos <= end && size <= end - pos, "truncated routing block");
+        bytes(input, size)
+    }
+}
+
+fn tree<R: Read + Seek>(
+    input: &mut R,
     node: std::ops::Range<u64>,
     end: u64,
     origin: (i64, i64),
     depth: usize,
-    rules: &Rules<'_>,
-    graph: &mut Graphs,
-) -> Result<usize> {
+    visit: &mut impl FnMut(&mut R, DataBlockRef) -> Result<()>,
+) -> Result<()> {
     ensure!(depth < 64, "routing tree is too deep");
     let (mut x, mut y) = origin;
     let mut shift = None;
@@ -654,26 +679,26 @@ fn tree(
             _ => {}
         }
     }
-    let mut roads = 0;
     if let Some(shift) = shift.filter(|&s| s != 0) {
         ensure!(shift < end - node.start, "routing block outside section");
-        input.seek(SeekFrom::Start(node.start + shift))?;
-        let size = crate::obf::varint(input)?;
-        let pos = input.stream_position()?;
-        ensure!(pos <= end && size <= end - pos, "truncated routing block");
-        let block = bytes(input, size)?;
-        roads += decode_block(&block, (x, y), rules, graph)?;
+        visit(
+            input,
+            DataBlockRef {
+                offset: node.start + shift,
+                origin: (x, y),
+            },
+        )?;
     }
     input.seek(SeekFrom::Start(node.start))?;
     while let Some((field, value)) = next(input, node.end, Some(field::BOX_DATA_OFFSET))? {
         if let Field::Block(pos, size) = value {
             if field == field::BOX_CHILD {
-                roads += tree(input, pos..pos + size, end, (x, y), depth + 1, rules, graph)?;
+                tree(input, pos..pos + size, end, (x, y), depth + 1, visit)?;
             }
             input.seek(SeekFrom::Start(pos + size))?;
         }
     }
-    Ok(roads)
+    Ok(())
 }
 
 fn decode_block(
@@ -801,6 +826,18 @@ fn decode_points(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn enumerates_block_references_without_decoding_payloads() {
+        let mut input = std::io::Cursor::new([46, 0, 0, 0, 5, 255]);
+        let mut offsets = Vec::new();
+        tree(&mut input, 0..5, 6, (16, 32), 0, &mut |_, block| {
+            offsets.push((block.offset, block.origin));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(offsets, [(5, (16, 32))]);
+    }
 
     #[test]
     fn decodes_a_data_block_without_its_routing_tree() {
