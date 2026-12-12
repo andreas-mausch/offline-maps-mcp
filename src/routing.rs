@@ -79,7 +79,7 @@ pub fn inspect(
             continue;
         };
         match field {
-            field::INDEX_ENCODED_BLOCK => {
+            field::INDEX_ENCODED_BLOCK if graph.profile.is_none() => {
                 blocks += 1;
                 restrictions += count_restrictions(&bytes(input, size)?)?;
             }
