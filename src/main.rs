@@ -1,6 +1,7 @@
 mod address;
 mod obf;
 mod poi;
+mod routing;
 
 use anyhow::{Context, ensure};
 use rmcp::{ServerHandler, ServiceExt, model::ServerConfig, tool, tool_handler, tool_router};
@@ -246,7 +247,8 @@ async fn main() -> anyhow::Result<()> {
             (|| obf::inspect(std::io::BufReader::new(std::fs::File::open(&path)?)))()
                 .with_context(|| format!("cannot inspect {}", path.display()))?;
         let fields: Vec<_> = sections.iter().map(|&(field, _, _)| field).collect();
-        for (field, offset, size) in sections.into_iter().filter(|s| matches!(s.0, 7 | 8)) {
+        let mut routing_blocks = 0;
+        for (field, offset, size) in sections.into_iter().filter(|s| matches!(s.0, 7..=9)) {
             use std::io::{Read, Seek, SeekFrom};
             let mut file = std::fs::File::open(&path)?;
             file.seek(SeekFrom::Start(offset))?;
@@ -255,12 +257,13 @@ async fn main() -> anyhow::Result<()> {
             ensure!(bytes.len() as u64 == size, "truncated OBF section");
             match field {
                 7 => address::read(&bytes, &mut addresses),
+                9 => routing::count_blocks(&bytes).map(|count| routing_blocks += count),
                 _ => poi::read(&bytes, &mut pois),
             }
             .with_context(|| format!("cannot decode section {field} in {}", path.display()))?;
         }
         inventory.push(format!(
-            "{:?}: version {version}, sections {fields:?}",
+            "{:?}: version {version}, sections {fields:?}, routing blocks {routing_blocks}",
             path
         ));
     }

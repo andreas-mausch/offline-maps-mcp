@@ -35,6 +35,11 @@ fn hamburg_inventory() {
     let path = std::env::var_os("HAMBURG_OBF").expect("set HAMBURG_OBF to the extracted map");
     let response = call(path.as_ref(), "list_maps", "{}");
     assert!(response.contains("version 2, sections ["), "{response}");
+    let count = response
+        .split_once("routing blocks ")
+        .and_then(|(_, tail)| tail.split('"').next())
+        .and_then(|n| n.parse::<usize>().ok());
+    assert!(count.is_some_and(|n| n > 0), "{response}");
 }
 
 #[test]
