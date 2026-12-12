@@ -11,6 +11,46 @@ struct MapServer {
 
 #[tool_router]
 impl MapServer {
+    #[tool(
+        description = "Find all local POIs of an exact subtype within a radius in metres, nearest first"
+    )]
+    fn nearby_pois(
+        &self,
+        rmcp::handler::server::wrapper::Parameters(q): rmcp::handler::server::wrapper::Parameters<
+            NearbyQuery,
+        >,
+    ) -> Result<String, rmcp::ErrorData> {
+        if !(-90.0..=90.0).contains(&q.lat)
+            || !(-180.0..=180.0).contains(&q.lon)
+            || !q.radius_m.is_finite()
+            || q.radius_m <= 0.0
+            || q.subtype.trim().is_empty()
+        {
+            return Err(rmcp::ErrorData::invalid_params(
+                "Expected valid coordinates, positive radius and a subtype",
+                None,
+            ));
+        }
+        let mut hits = self
+            .pois
+            .iter()
+            .filter(|p| {
+                p.categories
+                    .iter()
+                    .any(|(_, s)| s.eq_ignore_ascii_case(q.subtype.trim()))
+            })
+            .filter_map(|p| {
+                let d = distance(q.lat, q.lon, p.lat, p.lon);
+                (d <= q.radius_m).then_some((d, p))
+            })
+            .collect::<Vec<_>>();
+        hits.sort_by(|a, b| a.0.total_cmp(&b.0));
+        Ok(hits
+            .into_iter()
+            .map(|(d, p)| format!("{} ({:.6}, {:.6}), {:.1} m", p.name, p.lat, p.lon, d))
+            .collect::<Vec<_>>()
+            .join("\n"))
+    }
     #[tool(description = "Search local points of interest by name or subtype")]
     fn search_pois(
         &self,
@@ -42,6 +82,22 @@ impl MapServer {
 #[derive(serde::Deserialize, rmcp::schemars::JsonSchema)]
 struct PoiQuery {
     query: String,
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+struct NearbyQuery {
+    lat: f64,
+    lon: f64,
+    radius_m: f64,
+    subtype: String,
+}
+
+fn distance(lat: f64, lon: f64, other_lat: f64, other_lon: f64) -> f64 {
+    let a = ((other_lat - lat).to_radians() / 2.0).sin().powi(2)
+        + lat.to_radians().cos()
+            * other_lat.to_radians().cos()
+            * ((other_lon - lon).to_radians() / 2.0).sin().powi(2);
+    12_742_000.0 * a.clamp(0.0, 1.0).sqrt().asin()
 }
 
 #[tool_handler]

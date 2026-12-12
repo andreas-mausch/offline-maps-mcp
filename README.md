@@ -2,7 +2,8 @@
 
 Lokaler Rust-MCP-Server über stdio. `list_maps` zeigt die geladenen
 Karten; `search_pois` sucht lokal nach Name oder exaktem Untertyp.
-Adresssuche, Umkreissuche, Wiki und Routing sind noch offen.
+`nearby_pois` sucht nach exaktem Untertyp und sortiert nach Entfernung.
+Adresssuche, Wiki und Routing sind noch offen.
 
 ## Hamburg als Testkarte
 
@@ -18,4 +19,5 @@ HAMBURG_OBF=/pfad/Germany_hamburg_europe_2.obf cargo test --offline --test mcp -
 
 `search_pois` mit `{"query":"Michaelis"}` findet die Hauptkirche
 St. Michaelis. Englische Planke 1 ist die Referenz für die geplante
-Adresssuche; der Michel ist auch der Bezugspunkt für die Umkreissuche.
+Adresssuche. Cafés im Umkreis von 500 m um den Michel liefert
+`nearby_pois` mit `{"lat":53.5484,"lon":9.9788,"radius_m":500,"subtype":"cafe"}`.

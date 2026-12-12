@@ -47,3 +47,18 @@ fn hamburg_michel() {
         "{response}"
     );
 }
+
+#[test]
+#[ignore = "requires the local Hamburg standard map"]
+fn hamburg_cafes_near_michel() {
+    let path = std::env::var_os("HAMBURG_OBF").expect("set HAMBURG_OBF to the extracted map");
+    let response = call(
+        path.as_ref(),
+        "nearby_pois",
+        r#"{"lat":53.5484,"lon":9.9788,"radius_m":500,"subtype":"cafe"}"#,
+    );
+    assert!(
+        response.contains(" m") && response.contains("53.54"),
+        "{response}"
+    );
+}
