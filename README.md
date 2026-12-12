@@ -87,7 +87,10 @@ Church (the Michel). To find cafés within 500 metres, call `nearby_pois`
 with `{"lat":53.5484,"lon":9.9788,"radius_m":500,"subtype":"cafe"}`.
 
 Use `search_addresses` with `{"query":"Englische Planke 1"}` to find
-the Michel's mapped address. Pass the returned coordinates and a
+the Michel's mapped address. Forward address lookup uses street
+references from the native OBF name index. Use the start of a street
+word, not an arbitrary substring inside it. Maps without a name index
+do not contribute forward address results. Pass the returned coordinates and a
 `radius_m` to `reverse_geocode` to find the nearest mapped building
 address. This does not interpolate house numbers or estimate addresses
 from road geometry.

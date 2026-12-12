@@ -2,7 +2,6 @@ mod address;
 mod obf;
 mod poi;
 mod routing;
-mod search;
 mod transit;
 
 use anyhow::{Context, ensure};
@@ -13,7 +12,7 @@ struct MapServer {
     pois: Vec<poi::Poi>,
     addresses: Vec<address::Address>,
     address_latitudes: Vec<usize>,
-    address_names: search::TextIndex,
+    address_names: address::NameIndex,
     graph: routing::Graphs,
     lines: Vec<transit::Line>,
 }
@@ -101,9 +100,11 @@ impl MapServer {
             return String::new();
         }
         self.address_names
-            .find(&needle)
-            .take(30)
+            .candidates(&needle)
+            .into_iter()
             .map(|i| &self.addresses[i])
+            .filter(|a| a.label.to_lowercase().contains(&needle))
+            .take(30)
             .map(address::Address::display)
             .collect::<Vec<_>>()
             .join("\n")
@@ -305,6 +306,7 @@ async fn main() -> anyhow::Result<()> {
     let mut inventory = Vec::new();
     let mut pois = Vec::new();
     let mut addresses = Vec::new();
+    let mut address_names = address::NameIndex::default();
     let mut graph = routing::Graphs::default();
     let mut lines = Vec::new();
     for path in std::env::args_os().skip(1).map(std::path::PathBuf::from) {
@@ -330,7 +332,7 @@ async fn main() -> anyhow::Result<()> {
                 4 => transit
                     .read(&bytes)
                     .and_then(|()| transit::read_lines(&bytes, &mut lines)),
-                7 => address::read(&bytes, &mut addresses),
+                7 => address::read(&bytes, &mut addresses, &mut address_names),
                 9 => routing::inspect(&bytes, &mut graph).map(|(blocks, roads, restrictions)| {
                     routing_blocks += blocks;
                     routing_roads += roads;
@@ -358,7 +360,6 @@ async fn main() -> anyhow::Result<()> {
     );
     let mut address_latitudes: Vec<_> = (0..addresses.len()).collect();
     address_latitudes.sort_unstable_by(|&a, &b| addresses[a].lat.total_cmp(&addresses[b].lat));
-    let address_names = search::TextIndex::new(addresses.iter().map(|a| a.label.clone()));
     MapServer {
         inventory: inventory.join("\n"),
         pois,
