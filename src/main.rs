@@ -159,6 +159,7 @@ struct MapServer {
     poi_cache: poi::TileCache,
     maps: Vec<MapFile>,
     reverse_index: Deferred<Vec<Vec<address::StreetIndexRef>>>,
+    routing_sections: Deferred<Vec<(usize, u64, u64, routing::Coverage)>>,
     transit: Deferred<TransitData>,
 }
 
@@ -216,8 +217,34 @@ impl MapServer {
     ) -> anyhow::Result<routing::Graph> {
         let mut graphs = routing::Graphs::for_profile(profile);
         graphs.restrict(area);
-        for map in &self.maps {
-            for &(_, offset, size) in map.sections.iter().filter(|s| s.0 == 9) {
+        let sections = self
+            .routing_sections
+            .get_or_init(|| {
+                let mut sections = Vec::new();
+                for (index, map) in self.maps.iter().enumerate() {
+                    let mut routing = map.sections.iter().filter(|s| s.0 == 9).peekable();
+                    if routing.peek().is_none() {
+                        continue;
+                    }
+                    let mut reader = obf::Reader::new(std::fs::File::open(&map.path)?)?;
+                    for &(_, offset, size) in routing {
+                        sections.push((
+                            index,
+                            offset,
+                            size,
+                            routing::coverage(&mut reader, offset, size).with_context(|| {
+                                format!("cannot read routing bounds in {}", map.path.display())
+                            })?,
+                        ));
+                    }
+                }
+                Ok(sections)
+            })
+            .as_ref()
+            .map_err(|e| anyhow::anyhow!("{e:#}"))?;
+        for &(index, offset, size, ref coverage) in sections {
+            if coverage.intersects(area) {
+                let map = &self.maps[index];
                 routing::inspect(
                     &mut obf::Reader::new(std::fs::File::open(&map.path)?)?,
                     offset,
@@ -988,6 +1015,7 @@ async fn main() -> anyhow::Result<()> {
         poi_cache: cache::Cache::new(512 * 1024 * 1024),
         maps,
         reverse_index: OnceLock::new(),
+        routing_sections: OnceLock::new(),
         transit: OnceLock::new(),
     }
     .serve(rmcp::transport::stdio())

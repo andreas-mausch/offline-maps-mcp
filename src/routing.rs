@@ -906,6 +906,37 @@ struct Bounds {
     bottom: i64,
 }
 
+pub struct Coverage(Vec<Bounds>);
+
+impl Coverage {
+    pub fn intersects(&self, area: (Point, Point)) -> bool {
+        self.0.iter().any(|b| b.intersects(area))
+    }
+}
+
+impl Bounds {
+    fn intersects(&self, (lo, hi): (Point, Point)) -> bool {
+        self.left - 16 <= i64::from(hi.0)
+            && self.right + 16 >= i64::from(lo.0)
+            && self.top - 16 <= i64::from(hi.1)
+            && self.bottom + 16 >= i64::from(lo.1)
+    }
+}
+
+pub fn coverage(input: &mut (impl Read + Seek), start: u64, size: u64) -> Result<Coverage> {
+    let mut roots = Vec::new();
+    input.seek(SeekFrom::Start(start))?;
+    while let Some((field, value)) = next(input, start + size, None)? {
+        if let Field::Block(pos, len) = value {
+            if field == field::INDEX_ROOT_BOX {
+                roots.push(box_header(input, pos + len, Bounds::default())?.0);
+            }
+            input.seek(SeekFrom::Start(pos + len))?;
+        }
+    }
+    Ok(Coverage(roots))
+}
+
 struct DataBlockRef {
     offset: u64,
     bounds: Bounds,
@@ -931,27 +962,8 @@ fn tree<R: Read + Seek>(
     visit: &mut impl FnMut(&mut R, DataBlockRef) -> Result<()>,
 ) -> Result<()> {
     ensure!(depth < 64, "routing tree is too deep");
-    let mut bounds = parent;
-    let mut shift = None;
-    while let Some((field, value)) = next(input, node.end, Some(field::BOX_DATA_OFFSET))? {
-        match (field, value) {
-            (field::BOX_LEFT, Field::Number(n)) => bounds.left = parent.left + signed(n)?,
-            (field::BOX_RIGHT, Field::Number(n)) => bounds.right = parent.right + signed(n)?,
-            (field::BOX_TOP, Field::Number(n)) => bounds.top = parent.top + signed(n)?,
-            (field::BOX_BOTTOM, Field::Number(n)) => bounds.bottom = parent.bottom + signed(n)?,
-            (field::BOX_DATA_OFFSET, Field::Number(n)) => shift = Some(n),
-            (_, Field::Block(pos, size)) => {
-                input.seek(SeekFrom::Start(pos + size))?;
-            }
-            _ => {}
-        }
-    }
-    if let Some((lo, hi)) = area
-        && (bounds.left - 16 > i64::from(hi.0)
-            || bounds.right + 16 < i64::from(lo.0)
-            || bounds.top - 16 > i64::from(hi.1)
-            || bounds.bottom + 16 < i64::from(lo.1))
-    {
+    let (bounds, shift) = box_header(input, node.end, parent)?;
+    if area.is_some_and(|area| !bounds.intersects(area)) {
         return Ok(());
     }
     if let Some(shift) = shift.filter(|&s| s != 0) {
@@ -974,6 +986,29 @@ fn tree<R: Read + Seek>(
         }
     }
     Ok(())
+}
+
+fn box_header(
+    input: &mut (impl Read + Seek),
+    end: u64,
+    parent: Bounds,
+) -> Result<(Bounds, Option<u64>)> {
+    let mut bounds = parent;
+    let mut shift = None;
+    while let Some((field, value)) = next(input, end, Some(field::BOX_DATA_OFFSET))? {
+        match (field, value) {
+            (field::BOX_LEFT, Field::Number(n)) => bounds.left = parent.left + signed(n)?,
+            (field::BOX_RIGHT, Field::Number(n)) => bounds.right = parent.right + signed(n)?,
+            (field::BOX_TOP, Field::Number(n)) => bounds.top = parent.top + signed(n)?,
+            (field::BOX_BOTTOM, Field::Number(n)) => bounds.bottom = parent.bottom + signed(n)?,
+            (field::BOX_DATA_OFFSET, Field::Number(n)) => shift = Some(n),
+            (_, Field::Block(pos, size)) => {
+                input.seek(SeekFrom::Start(pos + size))?;
+            }
+            _ => {}
+        }
+    }
+    Ok((bounds, shift))
 }
 
 fn decode_block(
