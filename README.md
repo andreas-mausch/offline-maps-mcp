@@ -1,23 +1,20 @@
 # geo-osm-obf-mcp
 
-Lokaler Rust-MCP-Server über stdio. `list_maps` zeigt die geladenen
-Karten; `search_pois` sucht lokal nach Name oder exaktem Untertyp.
-`nearby_pois` sucht nach exaktem Untertyp und sortiert nach Entfernung.
-Adresssuche, Wiki und Routing sind noch offen.
+Offline Rust MCP server over stdio. `list_maps` lists the loaded maps.
+`search_pois` matches a name or exact subtype, and `nearby_pois` finds
+POIs of a given subtype within a radius, nearest first.
 
-## Hamburg als Testkarte
+## Hamburg test map
 
-Einmalig die [Hamburger Standardkarte von OsmAnd](https://download.osmand.net/download.php?standard=yes&file=Germany_hamburg_europe_2.obf.zip)
-herunterladen und entpacken. Server und Test greifen danach nur auf die
-lokale Karte zu. Für `cargo --offline` müssen die Rust-Abhängigkeiten
-bereits lokal vorhanden sein.
+Download and extract the [Hamburg standard map from OsmAnd](https://download.osmand.net/download.php?standard=yes&file=Germany_hamburg_europe_2.obf.zip).
+The server and tests then use only the local map. `cargo --offline`
+requires the Rust dependencies to be available locally.
 
 ```sh
-cargo run --offline -- /pfad/Germany_hamburg_europe_2.obf
-HAMBURG_OBF=/pfad/Germany_hamburg_europe_2.obf cargo test --offline --test mcp -- --ignored
+cargo run --offline -- /path/Germany_hamburg_europe_2.obf
+HAMBURG_OBF=/path/Germany_hamburg_europe_2.obf cargo test --offline --test mcp -- --ignored
 ```
 
-`search_pois` mit `{"query":"Michaelis"}` findet die Hauptkirche
-St. Michaelis. Englische Planke 1 ist die Referenz für die geplante
-Adresssuche. Cafés im Umkreis von 500 m um den Michel liefert
-`nearby_pois` mit `{"lat":53.5484,"lon":9.9788,"radius_m":500,"subtype":"cafe"}`.
+Use `search_pois` with `{"query":"Michaelis"}` to find St. Michael's
+Church (the Michel). To find cafés within 500 metres, call `nearby_pois`
+with `{"lat":53.5484,"lon":9.9788,"radius_m":500,"subtype":"cafe"}`.

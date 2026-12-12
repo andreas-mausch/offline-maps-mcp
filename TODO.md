@@ -1,14 +1,14 @@
-# Offline-Kartenserver
+# Offline map server
 
-## Offen
+## Open
 
-- Adressdaten lesen; Englische Planke 1 suchen und rückwärts auflösen.
-- Hamburger Wiki-OBF prüfen; vorhandene Artikeltexte offline lesen.
-- Routingdaten lesen und Routen mit Profilen und Abbiegebeschränkungen testen.
-- MCP-End-to-End-Tests und Dokumentation für Offline-Betrieb ergänzen.
+- Read address data; find and reverse-geocode Englische Planke 1.
+- Test the Hamburg wiki OBF and read locally available article text.
+- Read routing data and test profiles and turn restrictions.
+- Extend end-to-end tests and document fully offline operation.
 
-## Erledigt
+## Done
 
-- 2026-12-12: Abschnittsverzeichnis und MCP-Inventar implementiert.
-- 2026-12-12: Hamburger Standard-OBF mit MCP-Integrationstest geprüft.
-- 2026-12-12: Michel per Name und Cafés per Radius über MCP gesucht.
+- 2026-12-12: Implemented the section directory and MCP inventory.
+- 2026-12-12: Verified the Hamburg standard OBF through MCP.
+- 2026-12-12: Found the Michel and nearby cafés through MCP.
