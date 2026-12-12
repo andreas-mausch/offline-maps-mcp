@@ -1,7 +1,8 @@
 # geo-osm-obf-mcp
 
-Lokaler Rust-MCP-Server über stdio. Derzeit verfügbar: `list_maps`.
-Adresssuche, POIs, Wiki und Routing sind noch nicht implementiert.
+Lokaler Rust-MCP-Server über stdio. `list_maps` zeigt die geladenen
+Karten; `search_pois` sucht lokal nach Name oder exaktem Untertyp.
+Adresssuche, Umkreissuche, Wiki und Routing sind noch offen.
 
 ## Hamburg als Testkarte
 
@@ -15,6 +16,6 @@ cargo run --offline -- /pfad/Germany_hamburg_europe_2.obf
 HAMBURG_OBF=/pfad/Germany_hamburg_europe_2.obf cargo test --offline --test mcp -- --ignored
 ```
 
-Referenz für die kommenden Suchtests: der Hamburger Michel
-(Hauptkirche St. Michaelis), Englische Planke 1. Er dient als Beispiel
-für Namenssuche, Adresssuche und Cafés in der Umgebung.
+`search_pois` mit `{"query":"Michaelis"}` findet die Hauptkirche
+St. Michaelis. Englische Planke 1 ist die Referenz für die geplante
+Adresssuche; der Michel ist auch der Bezugspunkt für die Umkreissuche.

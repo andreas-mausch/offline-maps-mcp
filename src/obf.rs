@@ -1,7 +1,7 @@
 use anyhow::{Result, ensure};
 use std::io::{Read, Seek, SeekFrom};
 
-fn varint(input: &mut impl Read) -> Result<u64> {
+pub(crate) fn varint(input: &mut impl Read) -> Result<u64> {
     let mut value = 0;
     for shift in (0..64).step_by(7) {
         let [byte] = fixed::<1>(input)?;
