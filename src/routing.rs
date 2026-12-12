@@ -286,10 +286,22 @@ impl Graph {
                 .min_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)))
                 .map(|(_, p)| p)
         };
-        self.route_between(snap(from)?, snap(to)?, (limit * 1000.0) as u64)
+        self.route_between(snap(from)?, snap(to)?, (limit * 1000.0) as u64, |_| true)
     }
 
-    pub fn route(&self, start: Coordinates, end: Coordinates) -> Option<RoadRoute> {
+    pub fn types(&self) -> impl Iterator<Item = &str> {
+        self.edges
+            .values()
+            .flatten()
+            .filter_map(|edge| edge.label.highway.as_deref())
+    }
+
+    pub fn route(
+        &self,
+        start: Coordinates,
+        end: Coordinates,
+        filters: &crate::filters::TypeFilters,
+    ) -> Option<RoadRoute> {
         fn nearest(points: impl Iterator<Item = Point>, target: (f64, f64)) -> Option<Point> {
             points
                 .map(|p| (meters(coords(p), target), p))
@@ -297,13 +309,33 @@ impl Graph {
                 .min_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)))
                 .map(|(_, p)| p)
         }
-        let start = nearest(self.edges.keys().copied(), start)?;
-        let end = nearest(self.edges.values().flatten().map(|edge| edge.to), end)?;
-        self.route_between(start, end, u64::MAX)
+        let allowed = |edge: &Edge| filters.allows(edge.label.highway.as_deref());
+        let start = nearest(
+            self.edges
+                .iter()
+                .filter(|(_, edges)| edges.iter().any(allowed))
+                .map(|(&p, _)| p),
+            start,
+        )?;
+        let end = nearest(
+            self.edges
+                .values()
+                .flatten()
+                .filter(|edge| allowed(edge))
+                .map(|edge| edge.to),
+            end,
+        )?;
+        self.route_between(start, end, u64::MAX, allowed)
     }
 
-    fn route_between(&self, start: Point, end: Point, limit_mm: u64) -> Option<RoadRoute> {
-        let (cost, path) = self.shortest(start, end, limit_mm)?;
+    fn route_between(
+        &self,
+        start: Point,
+        end: Point,
+        limit_mm: u64,
+        allowed: impl Fn(&Edge) -> bool,
+    ) -> Option<RoadRoute> {
+        let (cost, path) = self.shortest(start, end, limit_mm, allowed)?;
         let points: Vec<_> = std::iter::once(coords(start))
             .chain(path.iter().map(|edge| coords(edge.to)))
             .collect();
@@ -363,7 +395,13 @@ impl Graph {
         names
     }
 
-    fn shortest(&self, start: Point, end: Point, limit_mm: u64) -> Option<(u64, Vec<&Edge>)> {
+    fn shortest(
+        &self,
+        start: Point,
+        end: Point,
+        limit_mm: u64,
+        allowed: impl Fn(&Edge) -> bool,
+    ) -> Option<(u64, Vec<&Edge>)> {
         use std::{cmp::Reverse, collections::BinaryHeap};
         let mut queue = BinaryHeap::from([Reverse((0, start))]);
         let mut visited = HashMap::from([(start, (0, None))]);
@@ -381,7 +419,13 @@ impl Graph {
                 path.reverse();
                 return Some((cost, path));
             }
-            for edge in self.edges.get(&p).into_iter().flatten() {
+            for edge in self
+                .edges
+                .get(&p)
+                .into_iter()
+                .flatten()
+                .filter(|edge| allowed(edge))
+            {
                 let next = edge.to;
                 let candidate = cost + (meters(coords(p), coords(next)) * 1000.0).round() as u64;
                 if candidate <= limit_mm
@@ -742,6 +786,34 @@ mod tests {
             [Some("yes"), None, Some("no"), None]
         ));
         assert!(allows_car("service", [Some("no"), None, None, Some("yes")]));
+    }
+
+    #[test]
+    fn road_filter_excludes_edges_from_search_and_snapping() {
+        let mut graph = Graph::default();
+        let (a, b, c) = (
+            (1 << 30, 1 << 30),
+            ((1 << 30) + 512, 1 << 30),
+            ((1 << 30) + 1024, 1 << 30),
+        );
+        let road = |kind| RoadLabel {
+            highway: Some(Arc::from(kind)),
+            ..Default::default()
+        };
+        graph.add(&[a, b], "", false, &road("motorway"));
+        graph.add(&[b, c], "", false, &road("residential"));
+        let filters = crate::filters::TypeFilters {
+            exclude: vec!["motorway".into()],
+            ..Default::default()
+        };
+        let route = graph.route(coords(a), coords(c), &filters).unwrap();
+        assert_eq!(route.points, [coords(b), coords(c)]);
+        assert!(
+            graph
+                .shortest(a, c, u64::MAX, |edge| filters
+                    .allows(edge.label.highway.as_deref()))
+                .is_none()
+        );
     }
 
     #[test]

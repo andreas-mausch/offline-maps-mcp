@@ -1,3 +1,4 @@
+use crate::filters::TypeFilters;
 use crate::poi::{Value, fields};
 use crate::routing::{Coordinates, RoadRoute};
 use anyhow::Result;
@@ -16,6 +17,12 @@ pub struct Line {
     reference: String,
     mode: Option<String>,
     stops: Vec<Stop>,
+}
+
+impl Line {
+    pub fn mode(&self) -> Option<&str> {
+        self.mode.as_deref()
+    }
 }
 
 #[derive(serde::Serialize, schemars::JsonSchema)]
@@ -81,7 +88,7 @@ pub fn itineraries(
     start: Coordinates,
     end: Coordinates,
     geometry: bool,
-    modes: Option<&[String]>,
+    filters: &TypeFilters,
     walk: impl Fn(Coordinates, Coordinates, f64) -> Option<RoadRoute>,
 ) -> Vec<Itinerary> {
     use std::collections::{BTreeMap, HashMap};
@@ -119,12 +126,7 @@ pub fn itineraries(
     let mut by_name = HashMap::<_, Vec<_>>::new();
     let mut frontier = BTreeMap::new();
     for (l, line) in lines.iter().enumerate() {
-        if modes.is_some_and(|allowed| {
-            !line
-                .mode
-                .as_ref()
-                .is_some_and(|mode| allowed.contains(mode))
-        }) {
+        if !filters.allows(line.mode()) {
             continue;
         }
         for (i, stop) in line
@@ -395,16 +397,21 @@ mod tests {
             .collect();
         let (start, end) = ((53.0, 9.0), (53.0, 9.3));
         let walk = |_, _, _| None;
-        let routes = itineraries(&lines, start, end, false, None, walk);
-        assert!(itineraries(&lines, start, end, false, Some(&["subway".into()]), walk).is_empty());
+        let all = TypeFilters::default();
+        let subway = TypeFilters {
+            include: Some(vec!["subway".into()]),
+            ..Default::default()
+        };
+        let routes = itineraries(&lines, start, end, false, &all, walk);
+        assert!(itineraries(&lines, start, end, false, &subway, walk).is_empty());
         assert_eq!(routes[0].transfers, 2);
         assert_eq!(routes[0].legs.len(), 3);
-        assert!(itineraries(&lines, end, start, false, None, walk).is_empty());
-        assert!(itineraries(&lines, (53.0, 9.001), end, false, None, walk).is_empty());
+        assert!(itineraries(&lines, end, start, false, &all, walk).is_empty());
+        assert!(itineraries(&lines, (53.0, 9.001), end, false, &all, walk).is_empty());
         let mut lines = lines;
         lines[1].stops[0].lon += 0.001;
-        assert!(itineraries(&lines, start, end, false, None, walk).is_empty());
-        let routes = itineraries(&lines, start, end, false, None, |a, b, _| {
+        assert!(itineraries(&lines, start, end, false, &all, walk).is_empty());
+        let routes = itineraries(&lines, start, end, false, &all, |a, b, _| {
             Some(RoadRoute {
                 meters: gap(a, b),
                 points: vec![a, b],

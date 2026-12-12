@@ -1,4 +1,5 @@
 mod address;
+mod filters;
 mod obf;
 mod poi;
 mod routing;
@@ -42,6 +43,15 @@ struct MapInfo {
 #[derive(serde::Serialize, schemars::JsonSchema)]
 struct Maps {
     maps: Vec<MapInfo>,
+    route_types: RouteTypes,
+}
+
+#[derive(Clone, serde::Serialize, schemars::JsonSchema)]
+struct RouteTypes {
+    car: std::collections::BTreeSet<String>,
+    bicycle: std::collections::BTreeSet<String>,
+    foot: std::collections::BTreeSet<String>,
+    transit: std::collections::BTreeSet<String>,
 }
 
 #[derive(serde::Serialize, schemars::JsonSchema)]
@@ -129,6 +139,7 @@ enum RouteResult {
 }
 
 struct MapServer {
+    route_types: RouteTypes,
     inventory: Vec<MapInfo>,
     pois: Vec<poi::Poi>,
     addresses: Vec<address::Address>,
@@ -159,18 +170,48 @@ impl MapServer {
         }
         let start = (q.start_lat, q.start_lon);
         let end = (q.end_lat, q.end_lon);
+        if q.filters.is_some() && q.transit_modes.is_some() {
+            return Err(rmcp::ErrorData::invalid_params(
+                "Use filters or transit_modes, not both",
+                None,
+            ));
+        }
+        let types = match q.profile {
+            routing::Profile::Car => &self.route_types.car,
+            routing::Profile::Bicycle => &self.route_types.bicycle,
+            routing::Profile::Foot => &self.route_types.foot,
+            routing::Profile::Transit => &self.route_types.transit,
+        };
+        if let Some(value) = q
+            .filters
+            .iter()
+            .flat_map(|filter| filter.values())
+            .find(|v| !types.contains(*v))
+        {
+            return Err(rmcp::ErrorData::invalid_params(
+                format!("Unknown route type {value:?} for this profile; see list_maps.route_types"),
+                None,
+            ));
+        }
+        let legacy_used = q.transit_modes.is_some();
+        let filters = q.filters.unwrap_or(filters::TypeFilters {
+            include: q.transit_modes,
+            ..Default::default()
+        });
         let result = if let Some(graph) = self.graph.get(q.profile) {
-            if q.transit_modes.is_some() {
+            if legacy_used {
                 return Err(rmcp::ErrorData::invalid_params(
                     "transit_modes requires the transit profile",
                     None,
                 ));
             }
-            graph.route(start, end).map(|route| RouteResult::Road {
-                distance_m: route.meters,
-                maneuvers: route.directions,
-                geometry: q.include_geometry.then_some(route.points),
-            })
+            graph
+                .route(start, end, &filters)
+                .map(|route| RouteResult::Road {
+                    distance_m: route.meters,
+                    maneuvers: route.directions,
+                    geometry: q.include_geometry.then_some(route.points),
+                })
         } else {
             let foot = self.graph.get(routing::Profile::Foot).expect("foot graph");
             let itineraries = transit::itineraries(
@@ -178,7 +219,7 @@ impl MapServer {
                 start,
                 end,
                 q.include_geometry,
-                q.transit_modes.as_deref(),
+                &filters,
                 |a, b, limit| foot.walk(a, b, limit),
             );
             (!itineraries.is_empty()).then_some(RouteResult::Transit {
@@ -369,6 +410,7 @@ impl MapServer {
     fn list_maps(&self) -> Json<Maps> {
         Json(Maps {
             maps: self.inventory.clone(),
+            route_types: self.route_types.clone(),
         })
     }
 }
@@ -382,6 +424,8 @@ struct PoiQuery {
 struct RouteQuery {
     #[serde(default)]
     profile: routing::Profile,
+    /// Hard type filters for the selected profile. See list_maps.route_types for valid values.
+    filters: Option<filters::TypeFilters>,
     /// Transit only: allowed OBF route types, e.g. ["subway"] or ["subway", "bus"]. Omit to allow all types. An empty list allows none.
     transit_modes: Option<Vec<String>>,
     /// Include road and walking geometry as [latitude, longitude] pairs.
@@ -528,7 +572,26 @@ async fn main() -> anyhow::Result<()> {
     let mut address_latitudes: Vec<_> = (0..addresses.len()).collect();
     address_latitudes.sort_unstable_by(|&a, &b| addresses[a].lat.total_cmp(&addresses[b].lat));
     graph.index_walk_vertices();
+    let road_types = |profile| {
+        graph
+            .get(profile)
+            .unwrap()
+            .types()
+            .map(str::to_owned)
+            .collect()
+    };
+    let route_types = RouteTypes {
+        car: road_types(routing::Profile::Car),
+        bicycle: road_types(routing::Profile::Bicycle),
+        foot: road_types(routing::Profile::Foot),
+        transit: lines
+            .iter()
+            .filter_map(transit::Line::mode)
+            .map(str::to_owned)
+            .collect(),
+    };
     MapServer {
+        route_types,
         inventory,
         pois,
         addresses,

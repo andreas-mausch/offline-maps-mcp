@@ -53,7 +53,7 @@ fn hamburg_subway_filter() {
         route(
             path.as_ref(),
             &format!(
-                r#"{{"profile":"transit","transit_modes":["subway"],"start_lat":{lat},"start_lon":{lon},"end_lat":53.5413,"end_lon":9.9841}}"#
+                r#"{{"profile":"transit","filters":{{"include":["subway"]}},"start_lat":{lat},"start_lon":{lon},"end_lat":53.5413,"end_lon":9.9841}}"#
             ),
         )
     };

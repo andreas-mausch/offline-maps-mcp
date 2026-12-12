@@ -67,7 +67,8 @@ All seven tools advertise an `outputSchema` and return `structuredContent`.
 The text block contains the same data serialized as JSON for clients that
 only read text blocks. The local transport remains MCP over stdio.
 
-- `list_maps`: `maps` contains map metadata and coverage counts.
+- `list_maps`: `maps` contains map metadata and coverage counts;
+  `route_types` lists every accepted filter value per profile for the loaded maps.
 - `search_addresses`, `search_pois`, and `nearby_pois`: `hits` is an
   array, empty when there are no matches. Nearby hits include `distance_m`.
 - `reverse_geocode`: `hit` is an address with `distance_m`, or `null`.
@@ -82,7 +83,7 @@ only read text blocks. The local transport remains MCP over stdio.
 | `search_pois`       | `query` (name or exact subtype)                 | None               |
 | `nearby_pois`       | `lat`, `lon`, `radius_m`, `subtype`              | None               |
 | `search_wiki`       | `query` (place name), `language` (e.g. `de`)    | None               |
-| `route`             | `start_lat`, `start_lon`, `end_lat`, `end_lon`  | `profile`, `include_geometry` |
+| `route`             | `start_lat`, `start_lon`, `end_lat`, `end_lon`  | `profile`, `include_geometry`, `filters` |
 
 - Coordinates are numbers in decimal degrees: latitude from −90 to 90,
   longitude from −180 to 180 (inclusive).
@@ -92,6 +93,31 @@ only read text blocks. The local transport remains MCP over stdio.
   as `cafe` for `subtype`.
 - `profile` defaults to `car`. The accepted values are `car`, `bicycle`,
   `foot`, and `transit`.
+
+### Route type filters
+
+Add `filters` to the route arguments, alongside the coordinates:
+
+| Goal | Additional arguments |
+| --- | --- |
+| Only subway rides | `"profile":"transit", "filters":{"include":["subway"]}` |
+| No motorways or ramps | `"profile":"car", "filters":{"exclude":["motorway","motorway_link"]}` |
+
+Call `list_maps` and read `route_types.car`, `.bicycle`, `.foot`, or
+`.transit` for the complete, sorted list of valid values. There is no
+fixed list: these are the exact case-sensitive types in the loaded
+routing data for each profile. Road profiles match the OBF `highway`
+value; transit matches the OBF route type. `motorway` is the main
+carriageway and `motorway_link` covers motorway ramps. A value not listed
+for the selected profile (including one absent from the loaded maps)
+is an input error.
+
+Omit `include` to allow all types; an empty `include` allows none.
+`exclude` takes precedence over `include`. Filters never override profile
+access rules. They apply before endpoint snapping and during road search;
+for transit they restrict rides, not walking legs. If no matching path
+exists, the result is `no_route`. The legacy `transit_modes` allowlist is
+still supported for transit but cannot be combined with `filters`.
 
 ## Hamburg examples
 
@@ -160,11 +186,6 @@ parameters apply. The response contains `itineraries` with ordered
 It searches up to three transfers and offers more-transfer alternatives
 when they reduce walking. A per-stop ranking penalty discourages transit
 detours; it is not a travel-time estimate. `schedule_checked` is `false`.
-
-To restrict rides to the subway, pass `transit_modes: ["subway"]` with
-the `transit` profile. Values match the route types stored in the map.
-Walking legs remain allowed; if no matching itinerary is found, the
-result is `no_route`. Omit the filter to allow all route types.
 
 Endpoint stop candidates are within 800 m in a straight line. Transfer
 candidates have the same name and are within 150 m. Non-coincident points
