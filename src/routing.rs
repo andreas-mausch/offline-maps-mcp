@@ -44,6 +44,30 @@ pub fn inspect(section: &[u8], graph: &mut Graph) -> Result<(usize, usize)> {
 type Point = (u32, u32);
 type Coordinates = (f64, f64);
 
+fn allows_car(highway: &str, access: [Option<&str>; 4]) -> bool {
+    let default = matches!(
+        highway.trim_end_matches("_link"),
+        "motorway"
+            | "trunk"
+            | "primary"
+            | "secondary"
+            | "tertiary"
+            | "unclassified"
+            | "residential"
+            | "living_street"
+            | "service"
+    );
+    !highway.is_empty()
+        && access
+            .into_iter()
+            .rev()
+            .flatten()
+            .next()
+            .map_or(default, |value| {
+                matches!(value, "yes" | "permissive" | "designated")
+            })
+}
+
 #[derive(Default)]
 pub struct Graph {
     edges: HashMap<Point, Vec<Point>>,
@@ -155,7 +179,8 @@ fn tree(
         for field in fields(block) {
             if let (6, Value::Bytes(road)) = field? {
                 let mut geometry = Vec::new();
-                let mut is_highway = false;
+                let mut highway = "";
+                let mut access = [None; 4];
                 let mut oneway = "";
                 let mut roundabout = false;
                 for field in fields(road) {
@@ -167,7 +192,11 @@ fn tree(
                             while !types.is_empty() {
                                 let id = crate::obf::varint(&mut types)?;
                                 match rules.get(&id).copied() {
-                                    Some(("highway", _)) => is_highway = true,
+                                    Some(("highway", value)) => highway = value,
+                                    Some(("access", value)) => access[0] = Some(value),
+                                    Some(("vehicle", value)) => access[1] = Some(value),
+                                    Some(("motor_vehicle", value)) => access[2] = Some(value),
+                                    Some(("motorcar", value)) => access[3] = Some(value),
                                     Some(("oneway", value)) => oneway = value,
                                     Some(("junction", "roundabout")) => roundabout = true,
                                     _ => {}
@@ -177,9 +206,15 @@ fn tree(
                         _ => {}
                     }
                 }
-                if is_highway && !geometry.is_empty() {
+                if !highway.is_empty() && !geometry.is_empty() {
                     roads += 1;
-                    graph.add(&geometry, oneway, roundabout);
+                    if allows_car(highway, access) {
+                        graph.add(
+                            &geometry,
+                            oneway,
+                            roundabout || matches!(highway, "motorway" | "motorway_link"),
+                        );
+                    }
                 }
             }
         }
@@ -212,6 +247,18 @@ fn decode_points(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn uses_the_most_specific_static_access_tag() {
+        assert!(allows_car("residential", [None; 4]));
+        assert!(!allows_car("footway", [None; 4]));
+        assert!(!allows_car("service", [Some("private"), None, None, None]));
+        assert!(!allows_car(
+            "residential",
+            [Some("yes"), None, Some("no"), None]
+        ));
+        assert!(allows_car("service", [Some("no"), None, None, Some("yes")]));
+    }
 
     #[test]
     fn respects_basic_oneway_and_roundabout_directions() {

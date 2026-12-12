@@ -16,7 +16,7 @@ struct MapServer {
 #[tool_router]
 impl MapServer {
     #[tool(
-        description = "Experimental shortest path on mapped highways; not suitable for navigation and does not check vehicle access or turn restrictions"
+        description = "Experimental shortest car path with static access filtering, not suitable for navigation; turn restrictions are not checked"
     )]
     fn experimental_route(
         &self,

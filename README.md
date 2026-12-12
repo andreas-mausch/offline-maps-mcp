@@ -34,11 +34,11 @@ integration tests alongside `HAMBURG_OBF`.
 
 `experimental_route` finds the shortest graph path between mapped
 vertices within 100 metres of the supplied endpoints. For example,
-from the Michel towards Hamburg City Hall:
+from the Michel towards a nearby road west of Hamburg City Hall:
 
 ```json
-{"start_lat":53.5484,"start_lon":9.9788,"end_lat":53.5505,"end_lon":9.9920}
+{"start_lat":53.5484,"start_lon":9.9788,"end_lat":53.5500,"end_lon":9.9900}
 ```
 
-This is not navigation: it neither applies travel profiles nor checks
-access rules or turn restrictions.
+This is not navigation: it uses a basic car profile with static access
+tags. It does not check conditional access or turn restrictions.

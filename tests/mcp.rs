@@ -10,7 +10,7 @@ fn hamburg_route() {
     let response = call(
         path.as_ref(),
         "experimental_route",
-        r#"{"start_lat":53.5484,"start_lon":9.9788,"end_lat":53.5505,"end_lon":9.9920}"#,
+        r#"{"start_lat":53.5484,"start_lon":9.9788,"end_lat":53.5500,"end_lon":9.9900}"#,
     );
     assert!(response.contains("Experimental graph path:"), "{response}");
 }
