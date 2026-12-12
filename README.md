@@ -31,3 +31,14 @@ Pass it as an additional server argument. Call `search_wiki` with
 stored in that map. The server does not fetch linked images or pages.
 Set `HAMBURG_WIKI_OBF` to the extracted file when running the ignored
 integration tests alongside `HAMBURG_OBF`.
+
+`experimental_route` finds the shortest graph path between mapped
+vertices within 100 metres of the supplied endpoints. For example,
+from the Michel towards Hamburg City Hall:
+
+```json
+{"start_lat":53.5484,"start_lon":9.9788,"end_lat":53.5505,"end_lon":9.9920}
+```
+
+This is not navigation: it neither applies travel profiles nor checks
+access rules or turn restrictions.

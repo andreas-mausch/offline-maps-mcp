@@ -3,6 +3,18 @@ use std::{
     process::{Command, Stdio},
 };
 
+#[test]
+#[ignore = "requires the local Hamburg standard map"]
+fn hamburg_route() {
+    let path = std::env::var_os("HAMBURG_OBF").expect("set HAMBURG_OBF to the extracted map");
+    let response = call(
+        path.as_ref(),
+        "experimental_route",
+        r#"{"start_lat":53.5484,"start_lon":9.9788,"end_lat":53.5505,"end_lon":9.9920}"#,
+    );
+    assert!(response.contains("Experimental graph path:"), "{response}");
+}
+
 fn call(path: &std::path::Path, tool: &str, arguments: &str) -> String {
     let mut child = Command::new(env!("CARGO_BIN_EXE_geo-osm-obf-mcp"))
         .arg(path)

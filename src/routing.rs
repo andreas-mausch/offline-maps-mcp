@@ -27,29 +27,69 @@ fn read_rules(section: &[u8]) -> Result<Rules<'_>> {
 }
 
 /// Count the encoded blocks in the routing section, excluding the separate HH index.
-pub fn inspect(section: &[u8]) -> Result<(usize, usize, usize)> {
+pub fn inspect(section: &[u8], graph: &mut Graph) -> Result<(usize, usize)> {
     let mut blocks = 0;
     let mut roads = 0;
     let rules = read_rules(section)?;
-    let mut graph = Graph::default();
     for field in fields(section) {
         match field? {
             (15, Value::Bytes(_)) => blocks += 1,
-            (3, Value::Bytes(root)) => roads += tree(section, root, (0, 0), 0, &rules, &mut graph)?,
+            (3, Value::Bytes(root)) => roads += tree(section, root, (0, 0), 0, &rules, graph)?,
             _ => {}
         }
     }
-    Ok((blocks, roads, graph.edges.len()))
+    Ok((blocks, roads))
 }
 
 type Point = (u32, u32);
+type Coordinates = (f64, f64);
 
 #[derive(Default)]
-struct Graph {
+pub struct Graph {
     edges: HashMap<Point, Vec<Point>>,
 }
 
 impl Graph {
+    pub fn route(&self, start: Coordinates, end: Coordinates) -> Option<(f64, Vec<Coordinates>)> {
+        fn nearest(points: impl Iterator<Item = Point>, target: (f64, f64)) -> Option<Point> {
+            points
+                .map(|p| (meters(coords(p), target), p))
+                .filter(|(d, _)| *d <= 100.0)
+                .min_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)))
+                .map(|(_, p)| p)
+        }
+        let start = nearest(self.edges.keys().copied(), start)?;
+        let end = nearest(self.edges.values().flatten().copied(), end)?;
+        let (cost, path) = self.shortest(start, end)?;
+        Some((cost as f64 / 1000.0, path.into_iter().map(coords).collect()))
+    }
+
+    fn shortest(&self, start: Point, end: Point) -> Option<(u64, Vec<Point>)> {
+        use std::{cmp::Reverse, collections::BinaryHeap};
+        let mut queue = BinaryHeap::from([Reverse((0, start))]);
+        let mut visited = HashMap::from([(start, (0, start))]);
+        while let Some(Reverse((cost, p))) = queue.pop() {
+            if visited[&p].0 != cost {
+                continue;
+            }
+            if p == end {
+                let mut path = vec![p];
+                while *path.last()? != start {
+                    path.push(visited[path.last()?].1);
+                }
+                path.reverse();
+                return Some((cost, path));
+            }
+            for &next in self.edges.get(&p).into_iter().flatten() {
+                let candidate = cost + (meters(coords(p), coords(next)) * 1000.0).round() as u64;
+                if visited.get(&next).is_none_or(|&(old, _)| candidate < old) {
+                    visited.insert(next, (candidate, p));
+                    queue.push(Reverse((candidate, next)));
+                }
+            }
+        }
+        None
+    }
     fn add(&mut self, points: &[Point], oneway: &str, roundabout: bool) {
         for pair in points.windows(2) {
             let (a, b) = (pair[0], pair[1]);
@@ -64,6 +104,19 @@ impl Graph {
             }
         }
     }
+}
+
+fn coords((x, y): Point) -> (f64, f64) {
+    const SCALE: f64 = (1u64 << 31) as f64;
+    let lat = (std::f64::consts::PI * (1.0 - 2.0 * y as f64 / SCALE))
+        .sinh()
+        .atan()
+        .to_degrees();
+    (lat, 360.0 * x as f64 / SCALE - 180.0)
+}
+
+fn meters(a: (f64, f64), b: (f64, f64)) -> f64 {
+    crate::distance(a.0, a.1, b.0, b.1)
 }
 
 fn tree(

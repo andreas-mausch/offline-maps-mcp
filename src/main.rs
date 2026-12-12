@@ -10,10 +10,43 @@ struct MapServer {
     inventory: String,
     pois: Vec<poi::Poi>,
     addresses: Vec<address::Address>,
+    graph: routing::Graph,
 }
 
 #[tool_router]
 impl MapServer {
+    #[tool(
+        description = "Experimental shortest path on mapped highways; not suitable for navigation and does not check vehicle access or turn restrictions"
+    )]
+    fn experimental_route(
+        &self,
+        rmcp::handler::server::wrapper::Parameters(q): rmcp::handler::server::wrapper::Parameters<
+            RouteQuery,
+        >,
+    ) -> Result<String, rmcp::ErrorData> {
+        for (lat, lon) in [(q.start_lat, q.start_lon), (q.end_lat, q.end_lon)] {
+            if !(-90.0..=90.0).contains(&lat) || !(-180.0..=180.0).contains(&lon) {
+                return Err(rmcp::ErrorData::invalid_params(
+                    "Expected valid coordinates",
+                    None,
+                ));
+            }
+        }
+        let Some((meters, points)) = self
+            .graph
+            .route((q.start_lat, q.start_lon), (q.end_lat, q.end_lon))
+        else {
+            return Ok("No connected route between vertices within 100 m of the endpoints".into());
+        };
+        let geometry = points
+            .into_iter()
+            .map(|(lat, lon)| format!("{lat:.6}, {lon:.6}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        Ok(format!(
+            "Experimental graph path: {meters:.1} m\n{geometry}"
+        ))
+    }
     #[tool(description = "Read offline Wikipedia article HTML by place name and language code")]
     fn search_wiki(
         &self,
@@ -170,6 +203,14 @@ struct PoiQuery {
 }
 
 #[derive(serde::Deserialize, schemars::JsonSchema)]
+struct RouteQuery {
+    start_lat: f64,
+    start_lon: f64,
+    end_lat: f64,
+    end_lon: f64,
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
 struct WikiQuery {
     query: String,
     language: String,
@@ -242,6 +283,7 @@ async fn main() -> anyhow::Result<()> {
     let mut inventory = Vec::new();
     let mut pois = Vec::new();
     let mut addresses = Vec::new();
+    let mut graph = routing::Graph::default();
     for path in std::env::args_os().skip(1).map(std::path::PathBuf::from) {
         let (version, sections) =
             (|| obf::inspect(std::io::BufReader::new(std::fs::File::open(&path)?)))()
@@ -249,7 +291,6 @@ async fn main() -> anyhow::Result<()> {
         let fields: Vec<_> = sections.iter().map(|&(field, _, _)| field).collect();
         let mut routing_blocks = 0;
         let mut routing_roads = 0;
-        let mut routing_sources = 0;
         for (field, offset, size) in sections.into_iter().filter(|s| matches!(s.0, 7..=9)) {
             use std::io::{Read, Seek, SeekFrom};
             let mut file = std::fs::File::open(&path)?;
@@ -259,17 +300,16 @@ async fn main() -> anyhow::Result<()> {
             ensure!(bytes.len() as u64 == size, "truncated OBF section");
             match field {
                 7 => address::read(&bytes, &mut addresses),
-                9 => routing::inspect(&bytes).map(|(blocks, roads, sources)| {
+                9 => routing::inspect(&bytes, &mut graph).map(|(blocks, roads)| {
                     routing_blocks += blocks;
                     routing_roads += roads;
-                    routing_sources += sources;
                 }),
                 _ => poi::read(&bytes, &mut pois),
             }
             .with_context(|| format!("cannot decode section {field} in {}", path.display()))?;
         }
         inventory.push(format!(
-            "{:?}: version {version}, sections {fields:?}, routing roads {routing_roads}, routing sources {routing_sources}, routing blocks {routing_blocks}",
+            "{:?}: version {version}, sections {fields:?}, routing roads {routing_roads}, routing blocks {routing_blocks}",
             path
         ));
     }
@@ -281,6 +321,7 @@ async fn main() -> anyhow::Result<()> {
         inventory: inventory.join("\n"),
         pois,
         addresses,
+        graph,
     }
     .serve(rmcp::transport::stdio())
     .await?
