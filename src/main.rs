@@ -577,6 +577,8 @@ async fn main() -> anyhow::Result<()> {
             .get(profile)
             .unwrap()
             .types()
+            .collect::<std::collections::HashSet<_>>()
+            .into_iter()
             .map(str::to_owned)
             .collect()
     };
