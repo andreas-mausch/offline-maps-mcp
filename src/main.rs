@@ -18,12 +18,28 @@ struct MapServer {
 #[tool_router]
 impl MapServer {
     #[tool(
+        description = "Find a transit itinerary with one change at a shared mapped stop; no timetable checks"
+    )]
+    fn transfer_transit(
+        &self,
+        rmcp::handler::server::wrapper::Parameters(q): rmcp::handler::server::wrapper::Parameters<
+            TransitQuery,
+        >,
+    ) -> String {
+        transit::one_transfer(
+            &self.lines,
+            (q.start_lat, q.start_lon),
+            (q.end_lat, q.end_lon),
+        )
+        .unwrap_or_else(|| "No connection with one change at a shared mapped stop".into())
+    }
+    #[tool(
         description = "Find a direct public transport line from OBF, without schedules or transfers"
     )]
     fn direct_transit(
         &self,
         rmcp::handler::server::wrapper::Parameters(q): rmcp::handler::server::wrapper::Parameters<
-            RouteQuery,
+            TransitQuery,
         >,
     ) -> String {
         transit::direct(
@@ -219,6 +235,14 @@ impl MapServer {
 #[derive(serde::Deserialize, rmcp::schemars::JsonSchema)]
 struct PoiQuery {
     query: String,
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+struct TransitQuery {
+    start_lat: f64,
+    start_lon: f64,
+    end_lat: f64,
+    end_lon: f64,
 }
 
 #[derive(serde::Deserialize, schemars::JsonSchema)]

@@ -13,6 +13,73 @@ pub struct Line {
     stops: Vec<Stop>,
 }
 
+pub fn one_transfer(lines: &[Line], start: (f64, f64), end: (f64, f64)) -> Option<String> {
+    let mut arrivals = std::collections::HashMap::<_, Vec<_>>::new();
+    let near = |stop: &Stop, target: (f64, f64)| {
+        let d = crate::distance(target.0, target.1, stop.lat, stop.lon);
+        (d <= 800.0 && !stop.name.is_empty()).then_some(d)
+    };
+    let key = |stop: &Stop| (stop.lat.to_bits(), stop.lon.to_bits());
+    for (line_id, line) in lines.iter().enumerate() {
+        let mut board: Option<(f64, usize)> = None;
+        for (i, stop) in line.stops.iter().enumerate() {
+            if let Some((distance, j)) = board
+                && !stop.name.is_empty()
+            {
+                arrivals
+                    .entry(key(stop))
+                    .or_default()
+                    .push((distance, line_id, j, i));
+            }
+            if let Some(d) = near(stop, start)
+                && board.is_none_or(|(old, _)| d < old)
+            {
+                board = Some((d, i));
+            }
+        }
+    }
+    type Candidate = ((f64, usize), usize, usize, usize, usize, usize, usize);
+    let mut best: Option<Candidate> = None;
+    for (line_id, line) in lines.iter().enumerate() {
+        let mut exit: Option<(f64, usize)> = None;
+        for (i, stop) in line.stops.iter().enumerate().rev() {
+            if let Some((distance, j)) = exit
+                && !stop.name.is_empty()
+            {
+                for &(approach, first, board, transfer) in
+                    arrivals.get(&key(stop)).into_iter().flatten()
+                {
+                    if first == line_id {
+                        continue;
+                    }
+                    let score = (approach + distance, transfer - board + j - i);
+                    if best.is_none_or(|(old, ..)| score < old) {
+                        best = Some((score, first, board, transfer, line_id, i, j));
+                    }
+                }
+            }
+            if let Some(d) = near(stop, end)
+                && exit.is_none_or(|(old, _)| d < old)
+            {
+                exit = Some((d, i));
+            }
+        }
+    }
+    let (_, first, board, transfer, second, change, exit) = best?;
+    let (a, b) = (&lines[first], &lines[second]);
+    Some(format!(
+        "Line {} towards {}: board at {}, alight at {}. Transfer to line {} towards {} at {}, alight at {}. Service times not checked.",
+        a.reference,
+        a.stops.last()?.name,
+        a.stops[board].name,
+        a.stops[transfer].name,
+        b.reference,
+        b.stops.last()?.name,
+        b.stops[change].name,
+        b.stops[exit].name
+    ))
+}
+
 struct Stop {
     name: String,
     lat: f64,
@@ -149,6 +216,28 @@ impl Coverage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn changes_at_a_shared_stop_in_travel_order() {
+        let stop = |name: &str, lon| Stop {
+            name: name.into(),
+            lat: 53.0,
+            lon,
+        };
+        let lines = [
+            Line {
+                reference: "A".into(),
+                stops: vec![stop("Start", 9.0), stop("Change", 9.1)],
+            },
+            Line {
+                reference: "B".into(),
+                stops: vec![stop("Change", 9.1), stop("End", 9.2)],
+            },
+        ];
+        let route = one_transfer(&lines, (53.0, 9.0), (53.0, 9.2)).unwrap();
+        assert!(route.contains("Transfer to line B"), "{route}");
+        assert!(one_transfer(&lines, (53.0, 9.2), (53.0, 9.0)).is_none());
+    }
 
     #[test]
     fn counts_routes_separately_from_stop_and_schedule_fields() {

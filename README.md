@@ -43,3 +43,8 @@ from the Michel towards a nearby road west of Hamburg City Hall:
 The optional `profile` is `car` (default), `bicycle`, or `foot`.
 These are basic static access profiles, not navigation. Conditional
 access and turn restrictions are not checked.
+
+Use `direct_transit` for direct lines and `transfer_transit` for a
+single change at stops with identical mapped coordinates. Both use
+`start_lat`, `start_lon`, `end_lat`, and `end_lon`, and look for stops
+within 800 metres of each endpoint. Neither checks service times.
