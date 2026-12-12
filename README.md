@@ -45,7 +45,8 @@ These are basic static access profiles, not navigation. Conditional
 access and turn restrictions are not checked.
 
 Set `profile` to `transit` for public transport. The same endpoint
-parameters apply. It prefers a direct line and otherwise tries one
-change between same-named stops at most 150 metres apart in a straight
+parameters apply. It prefers a direct line, then one change, then
+searches for itineraries with more changes. Transfers are between
+same-named stops at most 150 metres apart in a straight
 line. It does not verify walking paths between platforms. It looks for stops
 within 800 metres of each endpoint and does not check service times.

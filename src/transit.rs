@@ -16,6 +16,68 @@ pub struct Line {
     stops: Vec<Stop>,
 }
 
+pub fn multiple_transfers(lines: &[Line], start: (f64, f64), end: (f64, f64)) -> Option<String> {
+    use std::collections::{HashMap, HashSet, VecDeque};
+    let mut by_name = HashMap::<_, Vec<_>>::new();
+    let mut queue = VecDeque::new();
+    let mut seen = HashSet::new();
+    for (l, line) in lines.iter().enumerate() {
+        for (i, stop) in line
+            .stops
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| !s.name.is_empty())
+        {
+            by_name.entry(stop.name.as_str()).or_default().push((l, i));
+            if crate::distance(start.0, start.1, stop.lat, stop.lon) <= MAX_ENDPOINT_METERS {
+                queue.push_back((l, i, Vec::new()));
+                seen.insert((l, i));
+            }
+        }
+    }
+    while let Some((l, board, legs)) = queue.pop_front() {
+        let line = &lines[l];
+        for (exit, stop) in line
+            .stops
+            .iter()
+            .enumerate()
+            .skip(board + 1)
+            .filter(|(_, s)| !s.name.is_empty())
+        {
+            if crate::distance(end.0, end.1, stop.lat, stop.lon) <= MAX_ENDPOINT_METERS {
+                let mut legs = legs;
+                legs.push((l, board, exit));
+                let mut result = Vec::new();
+                for (id, board, exit) in legs {
+                    let line = &lines[id];
+                    result.push(format!(
+                        "Line {} towards {}: board at {}, alight at {}.",
+                        line.reference,
+                        line.stops.last()?.name,
+                        line.stops[board].name,
+                        line.stops[exit].name
+                    ));
+                }
+                result.push("Service times and walking paths not checked.".into());
+                return Some(result.join("\n"));
+            }
+            for &(next, index) in &by_name[stop.name.as_str()] {
+                let target = &lines[next].stops[index];
+                if next != l
+                    && crate::distance(stop.lat, stop.lon, target.lat, target.lon)
+                        <= MAX_TRANSFER_METERS
+                    && seen.insert((next, index))
+                {
+                    let mut path = legs.clone();
+                    path.push((l, board, exit));
+                    queue.push_back((next, index, path));
+                }
+            }
+        }
+    }
+    None
+}
+
 pub fn one_transfer(lines: &[Line], start: (f64, f64), end: (f64, f64)) -> Option<String> {
     let mut arrivals = std::collections::HashMap::<_, Vec<_>>::new();
     let near = |stop: &Stop, target: (f64, f64)| {
@@ -226,6 +288,28 @@ impl Coverage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finds_a_route_requiring_two_transfers() {
+        let lines: Vec<_> = (0..3)
+            .map(|i| Line {
+                reference: i.to_string(),
+                stops: (i..=i + 1)
+                    .map(|j| Stop {
+                        name: format!("Stop {j}"),
+                        lat: 53.0,
+                        lon: 9.0 + f64::from(j) / 10.0,
+                    })
+                    .collect(),
+            })
+            .collect();
+        let (start, end) = ((53.0, 9.0), (53.0, 9.3));
+        assert!(direct(&lines, start, end).is_none());
+        assert!(one_transfer(&lines, start, end).is_none());
+        let route = multiple_transfers(&lines, start, end).unwrap();
+        assert_eq!(route.matches("board at").count(), 3);
+        assert!(multiple_transfers(&lines, end, start).is_none());
+    }
 
     #[test]
     fn changes_at_a_shared_stop_in_travel_order() {

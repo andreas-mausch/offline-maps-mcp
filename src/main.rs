@@ -39,9 +39,8 @@ impl MapServer {
         let Some(graph) = self.graph.get(q.profile) else {
             return Ok(transit::direct(&self.lines, start, end)
                 .or_else(|| transit::one_transfer(&self.lines, start, end))
-                .unwrap_or_else(|| {
-                    "No transit connection found with at most one transfer".into()
-                }));
+                .or_else(|| transit::multiple_transfers(&self.lines, start, end))
+                .unwrap_or_else(|| "No transit connection found".into()));
         };
         let Some((meters, points)) = graph.route(start, end) else {
             return Ok("No connected route between vertices within 100 m of the endpoints".into());
