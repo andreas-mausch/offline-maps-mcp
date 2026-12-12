@@ -27,29 +27,43 @@ const CITY_COORDINATE_BITS: u32 = 31;
 const ADDRESS_COORDINATE_BITS: u32 = 24;
 const CITY_TO_ADDRESS_SHIFT: u32 = CITY_COORDINATE_BITS - ADDRESS_COORDINATE_BITS;
 fn index_buckets(
-    table: &[u8],
+    input: &mut (impl Read + Seek),
+    end: u64,
     prefix: &str,
     depth: usize,
-    visit: &mut impl FnMut(String, usize) -> Result<()>,
+    visit: &mut impl FnMut(&mut dyn ReadSeek, String, u64) -> Result<()>,
 ) -> Result<()> {
+    use crate::poi::{Field, bytes, next};
     const KEY: u64 = 3;
     const OFFSET: u64 = 4;
     const CHILD: u64 = 5;
     ensure!(depth < 64, "address name index is too deep");
     let mut key = String::new();
-    for field in crate::poi::fields_with_fixed_offset(table, Some(OFFSET)) {
-        match field? {
-            (KEY, Value::Bytes(s)) => key = format!("{prefix}{}", std::str::from_utf8(s)?),
-            (OFFSET, Value::Bytes(s)) => visit(
-                key.to_lowercase(),
-                u32::from_be_bytes(s.try_into()?) as usize,
-            )?,
-            (CHILD, Value::Bytes(s)) => index_buckets(s, &key, depth + 1, visit)?,
+    while let Some((field, value)) = next(input, end, Some(OFFSET))? {
+        match (field, value) {
+            (KEY, Field::Block(_, size)) => {
+                ensure!(size <= 4096, "address index key too long");
+                key = format!("{prefix}{}", std::str::from_utf8(&bytes(input, size)?)?);
+            }
+            (OFFSET, Field::Number(offset)) => {
+                let resume = input.stream_position()?;
+                visit(input, key.to_lowercase(), offset)?;
+                input.seek(SeekFrom::Start(resume))?;
+            }
+            (CHILD, Field::Block(pos, size)) => {
+                index_buckets(input, pos + size, &key, depth + 1, visit)?
+            }
+            (_, Field::Block(pos, size)) => {
+                input.seek(SeekFrom::Start(pos + size))?;
+            }
             _ => {}
         }
     }
     Ok(())
 }
+
+trait ReadSeek: Read + Seek {}
+impl<T: Read + Seek> ReadSeek for T {}
 
 pub struct Address {
     pub label: String,
@@ -65,55 +79,70 @@ pub fn find_streets(
     size: u64,
     query: &str,
 ) -> Result<std::collections::BTreeMap<u64, u64>> {
-    use crate::poi::{Field, bytes, next};
+    use crate::poi::{Field, next};
     let end = start + size;
     let mut streets = std::collections::BTreeMap::new();
     input.seek(SeekFrom::Start(start))?;
-    while let Some((field, value)) = next(input, end, false)? {
+    while let Some((field, value)) = next(input, end, None)? {
         let Field::Block(pos, len) = value else {
             continue;
         };
         if field == 7 {
-            while let Some((field, value)) = next(input, pos + len, false)? {
+            while let Some((field, value)) = next(input, pos + len, None)? {
                 let Field::Block(base, size) = value else {
                     continue;
                 };
                 if field == 4 {
-                    let table = bytes(input, size)?;
-                    index_buckets(&table, "", 0, &mut |prefix, offset| {
-                        if !query
-                            .split_whitespace()
-                            .any(|word| word.starts_with(&prefix) || prefix.starts_with(word))
-                        {
-                            return Ok(());
-                        }
-                        let bucket = base + offset as u64;
-                        for field in fields(&read_record(input, bucket, base..pos + len)?) {
-                            let (4, Value::Bytes(atom)) = field? else {
-                                continue;
-                            };
-                            let mut kind = 0;
-                            let mut street = None;
-                            for field in fields(atom) {
-                                match field? {
-                                    (3, Value::Number(n)) => kind = n,
-                                    (5, Value::Number(n)) if kind == 4 => {
-                                        street = bucket.checked_sub(n)
-                                    }
-                                    (6, Value::Number(n)) if let Some(street) = street => {
-                                        if let Some(city) = bucket.checked_sub(n)
-                                            && (start..pos).contains(&street)
-                                            && (start..pos).contains(&city)
-                                        {
-                                            streets.entry(street).or_insert(city);
+                    index_buckets(
+                        input,
+                        base + size,
+                        "",
+                        0,
+                        &mut |mut input, prefix, offset| {
+                            if !query
+                                .split_whitespace()
+                                .any(|word| word.starts_with(&prefix) || prefix.starts_with(word))
+                            {
+                                return Ok(());
+                            }
+                            let bucket = base + offset;
+                            let (body, size) = record_payload(&mut input, bucket, base..pos + len)?;
+                            while let Some((field, value)) = next(&mut input, body + size, None)? {
+                                let Field::Block(atom, size) = value else {
+                                    continue;
+                                };
+                                if field != 4 {
+                                    input.seek(SeekFrom::Start(atom + size))?;
+                                    continue;
+                                }
+                                let mut kind = 0;
+                                let mut street = None;
+                                while let Some((field, value)) =
+                                    next(&mut input, atom + size, None)?
+                                {
+                                    match (field, value) {
+                                        (3, Field::Number(n)) => kind = n,
+                                        (5, Field::Number(n)) if kind == 4 => {
+                                            street = bucket.checked_sub(n)
                                         }
+                                        (6, Field::Number(n)) if let Some(street) = street => {
+                                            if let Some(city) = bucket.checked_sub(n)
+                                                && (start..pos).contains(&street)
+                                                && (start..pos).contains(&city)
+                                            {
+                                                streets.entry(street).or_insert(city);
+                                            }
+                                        }
+                                        (_, Field::Block(pos, size)) => {
+                                            input.seek(SeekFrom::Start(pos + size))?;
+                                        }
+                                        _ => {}
                                     }
-                                    _ => {}
                                 }
                             }
-                        }
-                        Ok(())
-                    })?;
+                            Ok(())
+                        },
+                    )?;
                 }
                 input.seek(SeekFrom::Start(base + size))?;
             }
@@ -202,14 +231,14 @@ pub fn index_streets(
 ) -> Result<()> {
     use crate::poi::{Field, bytes, next};
     input.seek(SeekFrom::Start(offset))?;
-    while let Some((field, value)) = next(input, offset + size, false)? {
+    while let Some((field, value)) = next(input, offset + size, None)? {
         let Field::Block(pos, len) = value else {
             continue;
         };
         if field == field::INDEX_CITY_GROUP {
             let mut cities = Vec::new();
             let mut blocks = Vec::new();
-            while let Some((field, value)) = next(input, pos + len, false)? {
+            while let Some((field, value)) = next(input, pos + len, None)? {
                 let Field::Block(start, size) = value else {
                     continue;
                 };
@@ -226,7 +255,7 @@ pub fn index_streets(
             );
             for ((city, x, y), (start, size)) in cities.into_iter().zip(blocks) {
                 input.seek(SeekFrom::Start(start))?;
-                while let Some((field, value)) = next(input, start + size, false)? {
+                while let Some((field, value)) = next(input, start + size, None)? {
                     let Field::Block(offset, size) = value else {
                         continue;
                     };

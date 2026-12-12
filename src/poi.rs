@@ -152,7 +152,7 @@ fn fixed_length(input: &mut impl Read) -> Result<u64> {
 pub(crate) fn next(
     input: &mut (impl Read + Seek),
     end: u64,
-    in_box: bool,
+    offset_field: Option<u64>,
 ) -> Result<Option<(u64, Field)>> {
     if input.stream_position()? == end {
         return Ok(None);
@@ -160,12 +160,17 @@ pub(crate) fn next(
     let tag = crate::obf::varint(input)?;
     ensure!(tag >> 3 != 0, "invalid POI field number");
     let wire = tag & 7;
-    let offset = in_box && tag >> 3 == 14 && wire == 6;
+    let offset = offset_field == Some(tag >> 3) && wire == 6;
     let size = match wire {
         0 => crate::obf::varint(input)?,
         1 => 8,
         2 => crate::obf::varint(input)?,
         5 => 4,
+        6 if offset && offset_field == Some(4) => {
+            let mut raw = [0; 4];
+            input.read_exact(&mut raw)?;
+            u64::from(u32::from_be_bytes(raw))
+        }
         6 => fixed_length(input)?,
         _ => anyhow::bail!("unsupported POI wire type"),
     };
@@ -294,7 +299,7 @@ fn select(
     ensure!(depth <= 32, "POI tree too deep");
     let (px, py, pzoom) = parent;
     let (mut dz, mut dx, mut dy) = (0, 0, 0);
-    while let Some((field, value)) = next(input, end, true)? {
+    while let Some((field, value)) = next(input, end, Some(14))? {
         match (field, value) {
             (1, Field::Number(n)) => {
                 dz = u32::try_from(n)?;
@@ -340,7 +345,7 @@ pub fn visit(
     input.seek(SeekFrom::Start(start))?;
     let mut tables = Tables::default();
     let mut offsets = Vec::new();
-    while let Some((field, value)) = next(&mut input, end, false)? {
+    while let Some((field, value)) = next(&mut input, end, None)? {
         let Field::Block(pos, size) = value else {
             continue;
         };
