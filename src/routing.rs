@@ -454,6 +454,9 @@ fn directions(
                 && names[i].name.is_none()
                 && names[i].reference.is_none()
                 && meters(pair[0], pair[1]) <= MAX_CONNECTOR_M
+                && i + 1 < names.len()
+                && names[i + 1] == names[i]
+                && !crossings(i + 1).is_empty()
                 && (i + 1..names.len())
                     .take_while(|&j| names[j] == names[i])
                     .map(|j| points[j + 1])
