@@ -1,3 +1,4 @@
+mod address;
 mod obf;
 mod poi;
 
@@ -7,10 +8,61 @@ use rmcp::{ServerHandler, ServiceExt, model::ServerConfig, tool, tool_handler, t
 struct MapServer {
     inventory: String,
     pois: Vec<poi::Poi>,
+    addresses: Vec<address::Address>,
 }
 
 #[tool_router]
 impl MapServer {
+    #[tool(description = "Search local building addresses by street and house number")]
+    fn search_addresses(
+        &self,
+        rmcp::handler::server::wrapper::Parameters(q): rmcp::handler::server::wrapper::Parameters<
+            PoiQuery,
+        >,
+    ) -> String {
+        let needle = q.query.trim().to_lowercase();
+        if needle.is_empty() {
+            return String::new();
+        }
+        self.addresses
+            .iter()
+            .filter(|a| a.label.to_lowercase().contains(&needle))
+            .take(30)
+            .map(address::Address::display)
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[tool(description = "Find the nearest mapped building address within the given radius")]
+    fn reverse_geocode(
+        &self,
+        rmcp::handler::server::wrapper::Parameters(q): rmcp::handler::server::wrapper::Parameters<
+            ReverseQuery,
+        >,
+    ) -> Result<String, rmcp::ErrorData> {
+        if !(-90.0..=90.0).contains(&q.lat)
+            || !(-180.0..=180.0).contains(&q.lon)
+            || !q.radius_m.is_finite()
+            || q.radius_m <= 0.0
+        {
+            return Err(rmcp::ErrorData::invalid_params(
+                "Expected valid coordinates and a positive radius",
+                None,
+            ));
+        }
+        Ok(self
+            .addresses
+            .iter()
+            .filter_map(|a| {
+                let d = distance(q.lat, q.lon, a.lat, a.lon);
+                (d <= q.radius_m).then_some((d, a))
+            })
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .map_or_else(
+                || "No mapped address within radius".into(),
+                |(d, a)| format!("{}, {:.1} m", a.display(), d),
+            ))
+    }
     #[tool(
         description = "Find all local POIs of an exact subtype within a radius in metres, nearest first"
     )]
@@ -92,6 +144,13 @@ struct NearbyQuery {
     subtype: String,
 }
 
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+struct ReverseQuery {
+    lat: f64,
+    lon: f64,
+    radius_m: f64,
+}
+
 fn distance(lat: f64, lon: f64, other_lat: f64, other_lon: f64) -> f64 {
     let a = ((other_lat - lat).to_radians() / 2.0).sin().powi(2)
         + lat.to_radians().cos()
@@ -115,20 +174,24 @@ impl ServerHandler for MapServer {
 async fn main() -> anyhow::Result<()> {
     let mut inventory = Vec::new();
     let mut pois = Vec::new();
+    let mut addresses = Vec::new();
     for path in std::env::args_os().skip(1).map(std::path::PathBuf::from) {
         let (version, sections) =
             (|| obf::inspect(std::io::BufReader::new(std::fs::File::open(&path)?)))()
                 .with_context(|| format!("cannot inspect {}", path.display()))?;
         let fields: Vec<_> = sections.iter().map(|&(field, _, _)| field).collect();
-        for (_, offset, size) in sections.into_iter().filter(|s| s.0 == 8) {
+        for (field, offset, size) in sections.into_iter().filter(|s| matches!(s.0, 7 | 8)) {
             use std::io::{Read, Seek, SeekFrom};
             let mut file = std::fs::File::open(&path)?;
             file.seek(SeekFrom::Start(offset))?;
             let mut bytes = Vec::new();
             file.take(size).read_to_end(&mut bytes)?;
-            ensure!(bytes.len() as u64 == size, "truncated POI section");
-            poi::read(&bytes, &mut pois)
-                .with_context(|| format!("cannot decode POIs in {}", path.display()))?;
+            ensure!(bytes.len() as u64 == size, "truncated OBF section");
+            match field {
+                7 => address::read(&bytes, &mut addresses),
+                _ => poi::read(&bytes, &mut pois),
+            }
+            .with_context(|| format!("cannot decode section {field} in {}", path.display()))?;
         }
         inventory.push(format!(
             "{:?}: version {version}, sections {fields:?}",
@@ -142,6 +205,7 @@ async fn main() -> anyhow::Result<()> {
     MapServer {
         inventory: inventory.join("\n"),
         pois,
+        addresses,
     }
     .serve(rmcp::transport::stdio())
     .await?

@@ -62,3 +62,29 @@ fn hamburg_cafes_near_michel() {
         "{response}"
     );
 }
+
+#[test]
+#[ignore = "requires the local Hamburg standard map"]
+fn hamburg_michel_address() {
+    let path = std::env::var_os("HAMBURG_OBF").expect("set HAMBURG_OBF to the extracted map");
+    let forward = call(
+        path.as_ref(),
+        "search_addresses",
+        r#"{"query":"Englische Planke 1"}"#,
+    );
+    let hit = forward
+        .split(r"\n")
+        .find_map(|line| {
+            line.split_once("Englische Planke 1, ")
+                .and_then(|(_, s)| s.split_once('('))
+                .and_then(|(_, s)| s.split_once(')'))
+        })
+        .unwrap_or_else(|| panic!("{forward}"));
+    let (lat, lon) = hit.0.split_once(", ").unwrap();
+    let reverse = call(
+        path.as_ref(),
+        "reverse_geocode",
+        &format!(r#"{{"lat":{lat},"lon":{lon},"radius_m":10}}"#),
+    );
+    assert!(reverse.contains("Englische Planke 1,"), "{reverse}");
+}

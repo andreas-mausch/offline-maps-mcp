@@ -18,3 +18,9 @@ HAMBURG_OBF=/path/Germany_hamburg_europe_2.obf cargo test --offline --test mcp -
 Use `search_pois` with `{"query":"Michaelis"}` to find St. Michael's
 Church (the Michel). To find cafés within 500 metres, call `nearby_pois`
 with `{"lat":53.5484,"lon":9.9788,"radius_m":500,"subtype":"cafe"}`.
+
+Use `search_addresses` with `{"query":"Englische Planke 1"}` to find
+the Michel's mapped address. Pass the returned coordinates and a
+`radius_m` to `reverse_geocode` to find the nearest mapped building
+address. This does not interpolate house numbers or estimate addresses
+from road geometry.

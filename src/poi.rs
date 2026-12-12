@@ -1,11 +1,11 @@
 use anyhow::{Result, ensure};
 
-enum Value<'a> {
+pub(crate) enum Value<'a> {
     Number(u64),
     Bytes(&'a [u8]),
 }
 
-fn fields(mut bytes: &[u8]) -> impl Iterator<Item = Result<(u64, Value<'_>)>> {
+pub(crate) fn fields(mut bytes: &[u8]) -> impl Iterator<Item = Result<(u64, Value<'_>)>> {
     std::iter::from_fn(move || {
         if bytes.is_empty() {
             return None;
@@ -56,7 +56,7 @@ pub struct Poi {
     pub lon: f64,
 }
 
-fn signed(n: u64) -> Result<i64> {
+pub(crate) fn signed(n: u64) -> Result<i64> {
     let n = u32::try_from(n)?;
     Ok(i64::from(n >> 1) ^ -i64::from(n & 1))
 }
