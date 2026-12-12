@@ -1,6 +1,9 @@
 use anyhow::{Result, ensure};
 use std::io::{Read, Seek, SeekFrom};
 use std::ops::ControlFlow;
+use std::sync::Arc;
+
+pub type TileCache = crate::cache::Cache<(usize, u64), Vec<Poi>>;
 
 pub(crate) enum Value<'a> {
     Number(u64),
@@ -65,6 +68,23 @@ pub struct Poi {
     pub categories: Vec<(String, String)>,
     pub lat: f64,
     pub lon: f64,
+}
+
+fn tile_heap_bytes(tile: &Vec<Poi>) -> usize {
+    tile.capacity() * size_of::<Poi>()
+        + tile
+            .iter()
+            .map(|p| {
+                fn strings(items: &Vec<(String, String)>) -> usize {
+                    items.capacity() * size_of::<(String, String)>()
+                        + items
+                            .iter()
+                            .map(|(a, b)| a.capacity() + b.capacity())
+                            .sum::<usize>()
+                }
+                p.name.capacity() + strings(&p.articles) + strings(&p.categories)
+            })
+            .sum::<usize>()
 }
 
 pub(crate) fn signed(n: u64) -> Result<i64> {
@@ -231,6 +251,7 @@ fn local_query_skips_invalid_data_in_an_unrelated_box() {
             0,
             section.len() as u64,
             Some(&area),
+            None,
             |_| panic!("invalid tile should never reach the visitor"),
         )
     };
@@ -288,7 +309,8 @@ pub fn visit(
     start: u64,
     size: u64,
     area: Option<&Area>,
-    mut visit: impl FnMut(Vec<Poi>) -> ControlFlow<()>,
+    cache: Option<(&TileCache, usize)>,
+    mut visit: impl FnMut(&[Poi]) -> ControlFlow<()>,
 ) -> Result<ControlFlow<()>> {
     let end = start + size;
     input.seek(SeekFrom::Start(start))?;
@@ -314,6 +336,15 @@ pub fn visit(
                         offset < end - start && start + offset < end,
                         "invalid POI data offset"
                     );
+                    let key = cache.map(|(_, map)| (map, start + offset));
+                    if let Some((cache, key)) = cache.zip(key).map(|((cache, _), key)| (cache, key))
+                        && let Some(tile) = cache.get(&key)
+                    {
+                        if visit(&tile).is_break() {
+                            return Ok(ControlFlow::Break(()));
+                        }
+                        continue;
+                    }
                     input.seek(SeekFrom::Start(start + offset))?;
                     let size = fixed_length(&mut input)?;
                     let data = input.stream_position()?;
@@ -321,13 +352,17 @@ pub fn visit(
                         data >= pos && data <= end && size <= end - data,
                         "invalid POI tile length"
                     );
-                    if visit(tables.decode(&bytes(&mut input, size)?)?).is_break() {
+                    let tile = Arc::new(tables.decode(&bytes(&mut input, size)?)?);
+                    if let (Some((cache, _)), Some(key)) = (cache, key) {
+                        cache.insert(key, Arc::clone(&tile), tile_heap_bytes(&tile));
+                    }
+                    if visit(&tile).is_break() {
                         return Ok(ControlFlow::Break(()));
                     }
                 }
                 break;
             }
-            9 if visit(tables.decode(&bytes(&mut input, size)?)?).is_break() => {
+            9 if visit(&tables.decode(&bytes(&mut input, size)?)?).is_break() => {
                 return Ok(ControlFlow::Break(()));
             }
             _ => {}

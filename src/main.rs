@@ -1,4 +1,5 @@
 mod address;
+mod cache;
 mod filters;
 mod obf;
 mod poi;
@@ -155,6 +156,7 @@ enum RouteResult {
 }
 
 struct MapServer {
+    poi_cache: poi::TileCache,
     maps: Vec<MapFile>,
     addresses: Deferred<Addresses>,
     routes: Deferred<Routes>,
@@ -305,17 +307,17 @@ impl MapServer {
             ));
         }
         let mut best = None;
-        visit_pois(&self.maps, None, |block| {
+        visit_pois(&self.maps, None, None, |block| {
             for p in block {
                 let name = p.name.to_lowercase();
                 if name.contains(&query)
                     && (best.is_none() || name == query)
                     && let Some((language, body)) = p
                         .articles
-                        .into_iter()
+                        .iter()
                         .find(|(lang, _)| lang.eq_ignore_ascii_case(q.language.trim()))
                 {
-                    best = Some((p.name, language, body));
+                    best = Some((p.name.clone(), language.clone(), body.clone()));
                     if name == query {
                         return ControlFlow::Break(());
                     }
@@ -424,7 +426,7 @@ impl MapServer {
         }
         let mut hits = Vec::new();
         let area = poi::Area::around(q.lat, q.lon, q.radius_m);
-        visit_pois(&self.maps, Some(&area), |block| {
+        visit_pois(&self.maps, Some(&area), Some(&self.poi_cache), |block| {
             hits.extend(
                 block
                     .iter()
@@ -459,7 +461,7 @@ impl MapServer {
             ));
         }
         let mut hits = Vec::new();
-        visit_pois(&self.maps, None, |block| {
+        visit_pois(&self.maps, None, None, |block| {
             hits.extend(
                 block
                     .iter()
@@ -598,14 +600,24 @@ impl ServerHandler for MapServer {
 fn visit_pois(
     maps: &[MapFile],
     area: Option<&poi::Area>,
-    mut visitor: impl FnMut(Vec<poi::Poi>) -> ControlFlow<()>,
+    cache: Option<&poi::TileCache>,
+    mut visitor: impl FnMut(&[poi::Poi]) -> ControlFlow<()>,
 ) -> Result<(), rmcp::ErrorData> {
-    for map in maps {
+    for (index, map) in maps.iter().enumerate() {
         for &(_, offset, size) in map.sections.iter().filter(|s| s.0 == 8) {
             let result = std::fs::File::open(&map.path)
                 .map(std::io::BufReader::new)
                 .map_err(anyhow::Error::from)
-                .and_then(|file| poi::visit(file, offset, size, area, &mut visitor))
+                .and_then(|file| {
+                    poi::visit(
+                        file,
+                        offset,
+                        size,
+                        area,
+                        cache.map(|cache| (cache, index)),
+                        &mut visitor,
+                    )
+                })
                 .map_err(|e| {
                     rmcp::ErrorData::internal_error(
                         format!("cannot decode POIs in {}: {e:#}", map.path.display()),
@@ -730,6 +742,7 @@ async fn main() -> anyhow::Result<()> {
         "usage: geo-osm-obf-mcp FILE.obf [FILE.obf ...]"
     );
     MapServer {
+        poi_cache: cache::Cache::new(64 * 1024 * 1024),
         maps,
         addresses: OnceLock::new(),
         routes: OnceLock::new(),

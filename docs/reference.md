@@ -79,8 +79,10 @@ their decoded data for the life of the server.
 
 The goal for all map data, including addresses, roads, and transit, is to
 read only the blocks needed for a query, without loading entire datasets
-into RAM. Frequently reused blocks can be retained in a shared cache with
-a fixed maximum memory budget. The bounded cache is not implemented yet.
+into RAM. Nearby POI searches share an LRU cache for decoded tiles with a
+64 MiB budget based on estimated allocation sizes. This budget does not
+cap total process memory or memory used by active queries. Global POI and
+Wikipedia scans bypass the cache so they do not evict local tiles.
 - `search_addresses`, `search_pois`, and `nearby_pois`: `hits` is an
   array, empty when there are no matches. Nearby hits include `distance_m`.
 - `reverse_geocode`: `hit` is an address with `distance_m`, or `null`.
