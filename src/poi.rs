@@ -190,10 +190,23 @@ pub(crate) fn next(
 }
 
 pub(crate) fn bytes(input: &mut impl Read, size: u64) -> Result<Vec<u8>> {
+    const MAX_RECORD_BYTES: u64 = 16 * 1024 * 1024;
+    ensure!(
+        size <= MAX_RECORD_BYTES,
+        "OBF record exceeds the 16 MiB read limit"
+    );
     let mut result = Vec::new();
     input.take(size).read_to_end(&mut result)?;
     ensure!(result.len() as u64 == size, "truncated POI block");
     Ok(result)
+}
+
+#[test]
+fn oversized_record_is_rejected_before_reading() {
+    let mut input = std::io::Cursor::new([42]);
+    let error = bytes(&mut input, 16 * 1024 * 1024 + 1).unwrap_err();
+    assert!(error.to_string().contains("read limit"));
+    assert_eq!(input.position(), 0);
 }
 
 pub struct Area {
