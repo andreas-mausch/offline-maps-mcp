@@ -14,23 +14,25 @@ works offline depends on the client and model you use.
 
 ## Quick start
 
-1. **Get a map.** Download and unzip the [Hamburg map from OsmAnd](https://download.osmand.net/download.php?standard=yes&file=Germany_hamburg_europe_2.obf.zip).
+1. **Get a map.** Choose a standard map for your region from the [OsmAnd downloads](https://osmand.net/get_indexes) and unzip it to get an `.obf` file.
 2. **Build the server.** With Rust installed, run `cargo build --release --locked` from the repository. Add `--offline` if the dependencies are already cached and you want to build without network access.
 3. **Connect your MCP client.** Add a local stdio server and configure your client to run this command with your actual paths:
 
    ```sh
    /absolute/path/to/target/release/geo-osm-obf-mcp \
-     /absolute/path/to/Germany_hamburg_europe_2.obf
+     /absolute/path/to/your-region.obf
    ```
 
 Pass more `.obf` paths to load more maps. To check your setup, ask your
 assistant: “Which maps are loaded?”
 
 > [!TIP]
-> For offline Wikipedia articles, download and unzip the [Hamburg wiki map](https://download.osmand.net/download.php?wiki=yes&file=Germany_hamburg_europe_2.wiki.obf.zip)
-> and add it as another argument.
+> For offline Wikipedia articles, download and unzip the wiki map for
+> your region, if available, and pass its `.wiki.obf` file as another argument.
 
-## Try it in Hamburg
+## Try it with your map
+
+Pick landmarks in a region you've loaded. For example, with the Hamburg maps:
 
 - “Find Englische Planke 1, the address of St. Michael’s Church (the Michel).”
 - “Which cafés are within 500 metres of the Michel?”
@@ -39,7 +41,7 @@ assistant: “Which maps are loaded?”
 
 ## What to expect
 
-- **Coverage comes from your maps.** The server searches the regions you load. Hamburg is the tested example.
+- **Coverage comes from your maps.** The server is not tied to Hamburg. Results depend on the data in the maps you load. Hamburg is used for integration tests; other regions may vary in coverage.
 - **Public transport without timetables.** Results show possible rides and mapped walks to, between, and from stops, not departure or arrival times.
 
 > [!WARNING]
