@@ -40,6 +40,11 @@ fn hamburg_inventory() {
         .and_then(|(_, tail)| tail.split('"').next())
         .and_then(|n| n.parse::<usize>().ok());
     assert!(count.is_some_and(|n| n > 0), "{response}");
+    let roads = response
+        .split_once("routing roads ")
+        .and_then(|(_, tail)| tail.split(',').next())
+        .and_then(|n| n.parse::<usize>().ok());
+    assert!(roads.is_some_and(|n| n > 1000), "{response}");
 }
 
 #[test]

@@ -5,7 +5,14 @@ pub(crate) enum Value<'a> {
     Bytes(&'a [u8]),
 }
 
-pub(crate) fn fields(mut bytes: &[u8]) -> impl Iterator<Item = Result<(u64, Value<'_>)>> {
+pub(crate) fn fields(bytes: &[u8]) -> impl Iterator<Item = Result<(u64, Value<'_>)>> {
+    fields_with_fixed_offset(bytes, None)
+}
+
+pub(crate) fn fields_with_fixed_offset(
+    mut bytes: &[u8],
+    offset_field: Option<u64>,
+) -> impl Iterator<Item = Result<(u64, Value<'_>)>> {
     std::iter::from_fn(move || {
         if bytes.is_empty() {
             return None;
@@ -18,6 +25,7 @@ pub(crate) fn fields(mut bytes: &[u8]) -> impl Iterator<Item = Result<(u64, Valu
                 1 => 8,
                 2 => crate::obf::varint(&mut bytes)?,
                 5 => 4,
+                6 if offset_field == Some(tag >> 3) => 4,
                 6 => {
                     let (prefix, rest) = bytes
                         .split_first_chunk::<4>()
