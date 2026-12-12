@@ -12,10 +12,27 @@ struct MapServer {
     pois: Vec<poi::Poi>,
     addresses: Vec<address::Address>,
     graph: routing::Graphs,
+    lines: Vec<transit::Line>,
 }
 
 #[tool_router]
 impl MapServer {
+    #[tool(
+        description = "Find a direct public transport line from OBF, without schedules or transfers"
+    )]
+    fn direct_transit(
+        &self,
+        rmcp::handler::server::wrapper::Parameters(q): rmcp::handler::server::wrapper::Parameters<
+            RouteQuery,
+        >,
+    ) -> String {
+        transit::direct(
+            &self.lines,
+            (q.start_lat, q.start_lon),
+            (q.end_lat, q.end_lon),
+        )
+        .unwrap_or_else(|| "No direct line with stops within 800 m of both endpoints".into())
+    }
     #[tool(
         description = "Experimental shortest path for car, bicycle, or foot; turn restrictions are not checked"
     )]
@@ -288,6 +305,7 @@ async fn main() -> anyhow::Result<()> {
     let mut pois = Vec::new();
     let mut addresses = Vec::new();
     let mut graph = routing::Graphs::default();
+    let mut lines = Vec::new();
     for path in std::env::args_os().skip(1).map(std::path::PathBuf::from) {
         let (version, sections) =
             (|| obf::inspect(std::io::BufReader::new(std::fs::File::open(&path)?)))()
@@ -304,7 +322,9 @@ async fn main() -> anyhow::Result<()> {
             file.take(size).read_to_end(&mut bytes)?;
             ensure!(bytes.len() as u64 == size, "truncated OBF section");
             match field {
-                4 => transit.read(&bytes),
+                4 => transit
+                    .read(&bytes)
+                    .and_then(|()| transit::read_lines(&bytes, &mut lines)),
                 7 => address::read(&bytes, &mut addresses),
                 9 => routing::inspect(&bytes, &mut graph).map(|(blocks, roads)| {
                     routing_blocks += blocks;
@@ -328,6 +348,7 @@ async fn main() -> anyhow::Result<()> {
         pois,
         addresses,
         graph,
+        lines,
     }
     .serve(rmcp::transport::stdio())
     .await?

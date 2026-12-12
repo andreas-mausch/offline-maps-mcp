@@ -5,6 +5,21 @@ use std::{
 
 #[test]
 #[ignore = "requires the local Hamburg standard map"]
+fn hamburg_direct_transit() {
+    let path = std::env::var_os("HAMBURG_OBF").expect("set HAMBURG_OBF");
+    let response = call(
+        path.as_ref(),
+        "direct_transit",
+        r#"{"start_lat":53.5484,"start_lon":9.9788,"end_lat":53.5528,"end_lon":10.0067}"#,
+    );
+    assert!(
+        response.contains("board at") && response.contains("alight at"),
+        "{response}"
+    );
+}
+
+#[test]
+#[ignore = "requires the local Hamburg standard map"]
 fn hamburg_route() {
     let path = std::env::var_os("HAMBURG_OBF").expect("set HAMBURG_OBF to the extracted map");
     let response = call(
