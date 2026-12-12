@@ -2,6 +2,7 @@ mod address;
 mod obf;
 mod poi;
 mod routing;
+mod transit;
 
 use anyhow::{Context, ensure};
 use rmcp::{ServerHandler, ServiceExt, model::ServerConfig, tool, tool_handler, tool_router};
@@ -293,8 +294,9 @@ async fn main() -> anyhow::Result<()> {
                 .with_context(|| format!("cannot inspect {}", path.display()))?;
         let fields: Vec<_> = sections.iter().map(|&(field, _, _)| field).collect();
         let mut routing_blocks = 0;
+        let mut transit = transit::Coverage::default();
         let mut routing_roads = 0;
-        for (field, offset, size) in sections.into_iter().filter(|s| matches!(s.0, 7..=9)) {
+        for (field, offset, size) in sections.into_iter().filter(|s| matches!(s.0, 4 | 7..=9)) {
             use std::io::{Read, Seek, SeekFrom};
             let mut file = std::fs::File::open(&path)?;
             file.seek(SeekFrom::Start(offset))?;
@@ -302,6 +304,7 @@ async fn main() -> anyhow::Result<()> {
             file.take(size).read_to_end(&mut bytes)?;
             ensure!(bytes.len() as u64 == size, "truncated OBF section");
             match field {
+                4 => transit.read(&bytes),
                 7 => address::read(&bytes, &mut addresses),
                 9 => routing::inspect(&bytes, &mut graph).map(|(blocks, roads)| {
                     routing_blocks += blocks;
@@ -312,8 +315,8 @@ async fn main() -> anyhow::Result<()> {
             .with_context(|| format!("cannot decode section {field} in {}", path.display()))?;
         }
         inventory.push(format!(
-            "{:?}: version {version}, sections {fields:?}, routing roads {routing_roads}, routing blocks {routing_blocks}",
-            path
+            "{:?}: version {version}, sections {fields:?}, routing roads {routing_roads}, transit routes {} ({} with stops, {} with schedules), routing blocks {routing_blocks}",
+            path, transit.routes, transit.with_stops, transit.with_schedule
         ));
     }
     ensure!(
