@@ -59,6 +59,27 @@ opencode mcp list
 Call `list_maps` to check which files loaded. The creation time comes from
 the OBF header, not the filesystem, and does not guarantee data freshness.
 
+## MCP tool reference
+
+| Tool                | Required arguments                             | Optional arguments |
+| ------------------- | ---------------------------------------------- | ------------------ |
+| `list_maps`         | None (`{}`)                                    | None               |
+| `search_addresses`  | `query` (street and house number)              | None               |
+| `reverse_geocode`   | `lat`, `lon`, `radius_m`                        | None               |
+| `search_pois`       | `query` (name or exact subtype)                 | None               |
+| `nearby_pois`       | `lat`, `lon`, `radius_m`, `subtype`              | None               |
+| `search_wiki`       | `query` (place name), `language` (e.g. `de`)    | None               |
+| `route`             | `start_lat`, `start_lon`, `end_lat`, `end_lon`  | `profile`          |
+
+- Coordinates are numbers in decimal degrees: latitude from −90 to 90,
+  longitude from −180 to 180 (inclusive).
+- `radius_m` is a positive number in metres. Route distances and transit
+  transfer gaps are also reported in metres.
+- `query`, `subtype`, and `language` are strings. Use an OBF subtype such
+  as `cafe` for `subtype`.
+- `profile` defaults to `car`. The accepted values are `car`, `bicycle`,
+  `foot`, and `transit`.
+
 ## Hamburg examples
 
 Use `search_pois` with `{"query":"Michaelis"}` to find St. Michael's
