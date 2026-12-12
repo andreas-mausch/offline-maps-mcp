@@ -189,8 +189,15 @@ struct Edge {
 
 #[derive(Clone, Default, PartialEq)]
 struct RoadLabel {
+    highway: Option<Arc<str>>,
     name: Option<Arc<str>>,
     reference: Option<Arc<str>>,
+}
+
+impl RoadLabel {
+    fn same_name_and_ref(&self, other: &Self) -> bool {
+        self.name == other.name && self.reference == other.reference
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, schemars::JsonSchema)]
@@ -209,6 +216,12 @@ pub struct Maneuver {
     pub action: Action,
     pub distance_from_previous_step_m: f64,
     pub street_name: Option<String>,
+    /// OBF highway tag of the segment entered at this maneuver.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub way_type: Option<String>,
+    /// Next named street on the route, not the name of the segment entered.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub toward_street_name: Option<String>,
     pub road_ref: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub crossing_hints: Vec<CrossingHint>,
@@ -226,6 +239,8 @@ impl Maneuver {
             action,
             distance_from_previous_step_m,
             street_name: label.name.as_deref().map(str::to_owned),
+            way_type: label.highway.as_deref().map(str::to_owned),
+            toward_street_name: None,
             road_ref: label.reference.as_deref().map(str::to_owned),
             crossing_hints: Vec::new(),
         }
@@ -444,7 +459,7 @@ fn directions(
         } else {
             Vec::new()
         };
-        if i > 0 && names[i] != names[i - 1] {
+        if i > 0 && !names[i].same_name_and_ref(names[i - 1]) {
             let incoming = bearing(pair[0], points[i - 1]) + 180.0;
             let outgoing = bearing(pair[0], pair[1]);
             let angle = turn_angle(incoming, outgoing);
@@ -455,10 +470,10 @@ fn directions(
                 && names[i].reference.is_none()
                 && meters(pair[0], pair[1]) <= MAX_CONNECTOR_M
                 && i + 1 < names.len()
-                && names[i + 1] == names[i]
+                && names[i + 1].same_name_and_ref(names[i])
                 && !crossings(i + 1).is_empty()
                 && (i + 1..names.len())
-                    .take_while(|&j| names[j] == names[i])
+                    .take_while(|&j| names[j].same_name_and_ref(names[i]))
                     .map(|j| points[j + 1])
                     .find(|&p| meters(pair[0], p) >= CONTINUATION_LOOKAHEAD_M)
                     .is_some_and(|p| {
@@ -493,6 +508,17 @@ fn directions(
         leg += meters(pair[0], pair[1]);
     }
     steps.push(Maneuver::new(Action::Arrive, leg, &empty));
+    let mut next_name = None;
+    for step in steps.iter_mut().rev() {
+        if let Some(name) = &step.street_name {
+            next_name = Some(name.clone());
+        } else if matches!(
+            step.action,
+            Action::TurnLeft | Action::TurnRight | Action::UTurn
+        ) {
+            step.toward_street_name = next_name.clone();
+        }
+    }
     steps
 }
 
@@ -594,6 +620,7 @@ fn tree(
                 }
                 if !highway.is_empty() && !geometry.is_empty() {
                     let label = RoadLabel {
+                        highway: Some(Arc::from(highway)),
                         name: name.cloned(),
                         reference: reference.cloned(),
                     };
@@ -664,10 +691,12 @@ mod tests {
             (0.0334, 0.001),
         ];
         let first = RoadLabel {
+            highway: None,
             name: Some(Arc::from("First Street")),
             reference: None,
         };
         let second = RoadLabel {
+            highway: None,
             name: None,
             reference: Some(Arc::from("HF039")),
         };

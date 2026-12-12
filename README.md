@@ -126,7 +126,10 @@ with the same JSON in a text block for older clients. Every result has
 
 Road results include `distance_m` and `maneuvers`. Each maneuver has an
 `action`, `distance_from_previous_step_m`, `street_name`, and `road_ref`.
-Missing names and references are `null`. For example:
+Missing names and references are `null`. `way_type` is the OBF highway
+tag of the segment entered. For unnamed turns, `toward_street_name`
+can identify the next named street on the route without naming the
+segment entered. For example:
 
 On unnamed paths, a junction with a named road branching to both sides
 can add optional `crossing_hints` to the preceding maneuver. Each hint
