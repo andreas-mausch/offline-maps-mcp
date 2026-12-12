@@ -1,4 +1,6 @@
 use anyhow::{Result, ensure};
+use std::io::{Read, Seek, SeekFrom};
+use std::ops::ControlFlow;
 
 pub(crate) enum Value<'a> {
     Number(u64),
@@ -70,41 +72,269 @@ pub(crate) fn signed(n: u64) -> Result<i64> {
     Ok(i64::from(n >> 1) ^ -i64::from(n & 1))
 }
 
-pub fn read(bytes: &[u8], result: &mut Vec<Poi>) -> Result<()> {
-    let mut categories = Vec::new();
-    let mut text_types = Vec::new();
-    for field in fields(bytes) {
-        match field? {
-            (3, Value::Bytes(table)) => {
-                let mut name = "";
-                let mut subtypes = Vec::new();
-                for field in fields(table) {
-                    match field? {
-                        (1, Value::Bytes(s)) => name = std::str::from_utf8(s)?,
-                        (3, Value::Bytes(s)) => subtypes.push(std::str::from_utf8(s)?),
-                        _ => {}
-                    }
+#[derive(Default)]
+struct Tables {
+    categories: Vec<Vec<u8>>,
+    text_types: Vec<Vec<u8>>,
+}
+
+impl Tables {
+    fn decode(&self, tile: &[u8]) -> Result<Vec<Poi>> {
+        let mut categories = Vec::new();
+        let mut text_types = Vec::new();
+        for table in &self.categories {
+            let mut name = "";
+            let mut subtypes = Vec::new();
+            for field in fields(table) {
+                match field? {
+                    (1, Value::Bytes(s)) => name = std::str::from_utf8(s)?,
+                    (3, Value::Bytes(s)) => subtypes.push(std::str::from_utf8(s)?),
+                    _ => {}
                 }
-                categories.push((name, subtypes));
             }
-            (5, Value::Bytes(table)) => {
-                for field in fields(table) {
-                    if let (4, Value::Bytes(entry)) = field? {
-                        let mut name = "";
-                        for field in fields(entry) {
-                            if let (1, Value::Bytes(value)) = field? {
-                                name = std::str::from_utf8(value)?;
-                            }
+            categories.push((name, subtypes));
+        }
+        for table in &self.text_types {
+            for field in fields(table) {
+                if let (4, Value::Bytes(entry)) = field? {
+                    let mut name = "";
+                    for field in fields(entry) {
+                        if let (1, Value::Bytes(value)) = field? {
+                            name = std::str::from_utf8(value)?;
                         }
-                        text_types.push(name);
                     }
+                    text_types.push(name);
                 }
             }
-            (9, Value::Bytes(tile)) => tile_points(tile, &categories, &text_types, result)?,
+        }
+        let mut result = Vec::new();
+        tile_points(tile, &categories, &text_types, &mut result)?;
+        Ok(result)
+    }
+}
+
+enum Field {
+    Number(u64),
+    Block(u64, u64),
+}
+
+fn fixed_length(input: &mut impl Read) -> Result<u64> {
+    let mut bytes = [0; 4];
+    input.read_exact(&mut bytes)?;
+    let high = u32::from_be_bytes(bytes);
+    if high & 0x8000_0000 == 0 {
+        return Ok(high.into());
+    }
+    input.read_exact(&mut bytes)?;
+    Ok((u64::from(high & 0x7fff_ffff) << 32) | u64::from(u32::from_be_bytes(bytes)))
+}
+
+fn next(input: &mut (impl Read + Seek), end: u64, in_box: bool) -> Result<Option<(u64, Field)>> {
+    if input.stream_position()? == end {
+        return Ok(None);
+    }
+    let tag = crate::obf::varint(input)?;
+    ensure!(tag >> 3 != 0, "invalid POI field number");
+    let wire = tag & 7;
+    let offset = in_box && tag >> 3 == 14 && wire == 6;
+    let size = match wire {
+        0 => crate::obf::varint(input)?,
+        1 => 8,
+        2 => crate::obf::varint(input)?,
+        5 => 4,
+        6 => fixed_length(input)?,
+        _ => anyhow::bail!("unsupported POI wire type"),
+    };
+    let pos = input.stream_position()?;
+    ensure!(
+        pos <= end && (wire == 0 || offset || size <= end - pos),
+        "truncated POI field"
+    );
+    Ok(Some((
+        tag >> 3,
+        if wire == 0 || offset {
+            Field::Number(size)
+        } else {
+            Field::Block(pos, size)
+        },
+    )))
+}
+
+fn bytes(input: &mut impl Read, size: u64) -> Result<Vec<u8>> {
+    let mut result = Vec::new();
+    input.take(size).read_to_end(&mut result)?;
+    ensure!(result.len() as u64 == size, "truncated POI block");
+    Ok(result)
+}
+
+pub struct Area {
+    north: f64,
+    south: f64,
+    lon: f64,
+    span: f64,
+}
+
+impl Area {
+    pub fn around(lat: f64, lon: f64, radius: f64) -> Self {
+        let angular = (radius / crate::EARTH_RADIUS_M).to_degrees() + 1e-9;
+        let max_lat = lat.abs() + angular;
+        let span = if max_lat >= 90.0 {
+            180.0
+        } else {
+            (angular / max_lat.to_radians().cos()).min(180.0)
+        };
+        Self {
+            north: mercator_y(lat + angular),
+            south: mercator_y(lat - angular),
+            lon,
+            span,
+        }
+    }
+
+    fn intersects(&self, x: i64, y: i64, zoom: u32) -> bool {
+        let scale = (1_u64 << zoom) as f64;
+        if y as f64 / scale > self.south || (y + 1) as f64 / scale < self.north {
+            return false;
+        }
+        let west = 360.0 * x as f64 / scale - 180.0;
+        let east = 360.0 * (x + 1) as f64 / scale - 180.0;
+        [-360.0, 0.0, 360.0].iter().any(|shift| {
+            west + shift <= self.lon + self.span && east + shift >= self.lon - self.span
+        })
+    }
+}
+
+fn mercator_y(lat: f64) -> f64 {
+    if lat >= 90.0 {
+        return f64::NEG_INFINITY;
+    }
+    if lat <= -90.0 {
+        return f64::INFINITY;
+    }
+    (1.0 - lat.to_radians().tan().asinh() / std::f64::consts::PI) / 2.0
+}
+
+#[cfg(test)]
+#[test]
+fn local_query_skips_invalid_data_in_an_unrelated_box() {
+    use std::io::Cursor;
+
+    let section = [
+        54, 0, 0, 0, 11, // box, zoom 2, x 0, y 0
+        8, 2, 16, 0, 24, 0, 118, 0, 0, 0, 17, // data offset
+        78, 0, 0, 0, 1, 255, // invalid tile
+    ];
+    let visit_area = |lon| {
+        let area = Area::around(75.0, lon, 100.0);
+        visit(
+            Cursor::new(section),
+            0,
+            section.len() as u64,
+            Some(&area),
+            |_| panic!("invalid tile should never reach the visitor"),
+        )
+    };
+    assert_eq!(visit_area(135.0).unwrap(), ControlFlow::Continue(()));
+    assert!(visit_area(-135.0).is_err());
+}
+
+fn select(
+    input: &mut (impl Read + Seek),
+    end: u64,
+    parent: (i64, i64, u32),
+    area: &Area,
+    offsets: &mut Vec<u64>,
+    depth: u32,
+) -> Result<()> {
+    ensure!(depth <= 32, "POI tree too deep");
+    let (px, py, pzoom) = parent;
+    let (mut dz, mut dx, mut dy) = (0, 0, 0);
+    while let Some((field, value)) = next(input, end, true)? {
+        match (field, value) {
+            (1, Field::Number(n)) => {
+                dz = u32::try_from(n)?;
+                ensure!(dz <= 31 - pzoom, "invalid POI box zoom");
+            }
+            (2, Field::Number(n)) => dx = signed(n)?,
+            (3, Field::Number(n)) => {
+                dy = signed(n)?;
+                if !area.intersects((px << dz) + dx, (py << dz) + dy, pzoom + dz) {
+                    break;
+                }
+            }
+            (10, Field::Block(pos, size)) => {
+                select(
+                    input,
+                    pos + size,
+                    ((px << dz) + dx, (py << dz) + dy, pzoom + dz),
+                    area,
+                    offsets,
+                    depth + 1,
+                )?;
+                input.seek(SeekFrom::Start(pos + size))?;
+            }
+            (14, Field::Number(offset)) => offsets.push(offset),
+            (_, Field::Block(pos, size)) => {
+                input.seek(SeekFrom::Start(pos + size))?;
+            }
             _ => {}
         }
     }
     Ok(())
+}
+
+pub fn visit(
+    mut input: impl Read + Seek,
+    start: u64,
+    size: u64,
+    area: Option<&Area>,
+    mut visit: impl FnMut(Vec<Poi>) -> ControlFlow<()>,
+) -> Result<ControlFlow<()>> {
+    let end = start + size;
+    input.seek(SeekFrom::Start(start))?;
+    let mut tables = Tables::default();
+    let mut offsets = Vec::new();
+    while let Some((field, value)) = next(&mut input, end, false)? {
+        let Field::Block(pos, size) = value else {
+            continue;
+        };
+        match field {
+            3 => tables.categories.push(bytes(&mut input, size)?),
+            5 => tables.text_types.push(bytes(&mut input, size)?),
+            6 => {
+                if let Some(area) = area {
+                    select(&mut input, pos + size, (0, 0, 0), area, &mut offsets, 0)?;
+                }
+            }
+            9 if area.is_some() => {
+                offsets.sort_unstable();
+                offsets.dedup();
+                for offset in offsets {
+                    ensure!(
+                        offset < end - start && start + offset < end,
+                        "invalid POI data offset"
+                    );
+                    input.seek(SeekFrom::Start(start + offset))?;
+                    let size = fixed_length(&mut input)?;
+                    let data = input.stream_position()?;
+                    ensure!(
+                        data >= pos && data <= end && size <= end - data,
+                        "invalid POI tile length"
+                    );
+                    if visit(tables.decode(&bytes(&mut input, size)?)?).is_break() {
+                        return Ok(ControlFlow::Break(()));
+                    }
+                }
+                break;
+            }
+            9 if visit(tables.decode(&bytes(&mut input, size)?)?).is_break() => {
+                return Ok(ControlFlow::Break(()));
+            }
+            _ => {}
+        }
+        input.seek(SeekFrom::Start(pos + size))?;
+    }
+    Ok(ControlFlow::Continue(()))
 }
 
 fn tile_points(

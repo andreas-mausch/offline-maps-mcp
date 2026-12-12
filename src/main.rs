@@ -8,6 +8,7 @@ mod transit;
 use anyhow::{Context, ensure};
 use rmcp::handler::server::wrapper::Json;
 use rmcp::{ServerHandler, ServiceExt, model::ServerConfig, tool, tool_handler, tool_router};
+use std::ops::ControlFlow;
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
@@ -155,7 +156,6 @@ enum RouteResult {
 
 struct MapServer {
     maps: Vec<MapFile>,
-    pois: Deferred<Vec<poi::Poi>>,
     addresses: Deferred<Addresses>,
     routes: Deferred<Routes>,
 }
@@ -304,25 +304,34 @@ impl MapServer {
                 None,
             ));
         }
-        let Some((poi, (language, body))) = deferred(&self.pois, || load_pois(&self.maps))?
-            .iter()
-            .filter(|p| !p.articles.is_empty() && p.name.to_lowercase().contains(&query))
-            .filter_map(|p| {
-                p.articles
-                    .iter()
-                    .find(|(lang, _)| lang.eq_ignore_ascii_case(q.language.trim()))
-                    .map(|article| (p, article))
-            })
-            .min_by_key(|(p, _)| p.name.to_lowercase() != query)
-        else {
+        let mut best = None;
+        visit_pois(&self.maps, None, |block| {
+            for p in block {
+                let name = p.name.to_lowercase();
+                if name.contains(&query)
+                    && (best.is_none() || name == query)
+                    && let Some((language, body)) = p
+                        .articles
+                        .into_iter()
+                        .find(|(lang, _)| lang.eq_ignore_ascii_case(q.language.trim()))
+                {
+                    best = Some((p.name, language, body));
+                    if name == query {
+                        return ControlFlow::Break(());
+                    }
+                }
+            }
+            ControlFlow::Continue(())
+        })?;
+        let Some((name, language, body)) = best else {
             return Ok(Json(Match { hit: None }));
         };
         let body =
-            wiki_body(body).map_err(|e| rmcp::ErrorData::internal_error(e.to_string(), None))?;
+            wiki_body(&body).map_err(|e| rmcp::ErrorData::internal_error(e.to_string(), None))?;
         Ok(Json(Match {
             hit: Some(Article {
-                name: poi.name.clone(),
-                language: language.clone(),
+                name,
+                language,
                 html: body,
             }),
         }))
@@ -413,28 +422,29 @@ impl MapServer {
                 None,
             ));
         }
-        let mut hits = deferred(&self.pois, || load_pois(&self.maps))?
-            .iter()
-            .filter(|p| {
-                p.categories
+        let mut hits = Vec::new();
+        let area = poi::Area::around(q.lat, q.lon, q.radius_m);
+        visit_pois(&self.maps, Some(&area), |block| {
+            hits.extend(
+                block
                     .iter()
-                    .any(|(_, s)| s.eq_ignore_ascii_case(q.subtype.trim()))
-            })
-            .filter_map(|p| {
-                let d = distance(q.lat, q.lon, p.lat, p.lon);
-                (d <= q.radius_m).then_some((d, p))
-            })
-            .collect::<Vec<_>>();
-        hits.sort_by(|a, b| a.0.total_cmp(&b.0));
-        Ok(Json(Hits {
-            hits: hits
-                .into_iter()
-                .map(|(distance_m, p)| Nearby {
-                    place: p.into(),
-                    distance_m,
-                })
-                .collect(),
-        }))
+                    .filter(|p| {
+                        p.categories
+                            .iter()
+                            .any(|(_, s)| s.eq_ignore_ascii_case(q.subtype.trim()))
+                    })
+                    .filter_map(|p| {
+                        let d = distance(q.lat, q.lon, p.lat, p.lon);
+                        (d <= q.radius_m).then(|| Nearby {
+                            place: p.into(),
+                            distance_m: d,
+                        })
+                    }),
+            );
+            ControlFlow::Continue(())
+        })?;
+        hits.sort_by(|a, b| a.distance_m.total_cmp(&b.distance_m));
+        Ok(Json(Hits { hits }))
     }
     #[tool(description = "Search local points of interest by name or subtype")]
     fn search_pois(
@@ -448,19 +458,27 @@ impl MapServer {
                 None,
             ));
         }
-        Ok(Json(Hits {
-            hits: deferred(&self.pois, || load_pois(&self.maps))?
-                .iter()
-                .filter(|p| {
-                    p.name.to_lowercase().contains(&needle)
-                        || p.categories
-                            .iter()
-                            .any(|(_, subtype)| subtype.to_lowercase() == needle)
-                })
-                .take(30)
-                .map(PoiHit::from)
-                .collect(),
-        }))
+        let mut hits = Vec::new();
+        visit_pois(&self.maps, None, |block| {
+            hits.extend(
+                block
+                    .iter()
+                    .filter(|p| {
+                        p.name.to_lowercase().contains(&needle)
+                            || p.categories
+                                .iter()
+                                .any(|(_, subtype)| subtype.to_lowercase() == needle)
+                    })
+                    .take(30 - hits.len())
+                    .map(PoiHit::from),
+            );
+            if hits.len() == 30 {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        })?;
+        Ok(Json(Hits { hits }))
     }
     #[tool(
         description = "List local OBF files. Set details to true to load routing coverage and filter types"
@@ -577,15 +595,29 @@ impl ServerHandler for MapServer {
     }
 }
 
-fn load_pois(maps: &[MapFile]) -> anyhow::Result<Vec<poi::Poi>> {
-    let mut pois = Vec::new();
+fn visit_pois(
+    maps: &[MapFile],
+    area: Option<&poi::Area>,
+    mut visitor: impl FnMut(Vec<poi::Poi>) -> ControlFlow<()>,
+) -> Result<(), rmcp::ErrorData> {
     for map in maps {
-        for &section in map.sections.iter().filter(|s| s.0 == 8) {
-            poi::read(&map.read(section)?, &mut pois)
-                .with_context(|| format!("cannot decode POIs in {}", map.path.display()))?;
+        for &(_, offset, size) in map.sections.iter().filter(|s| s.0 == 8) {
+            let result = std::fs::File::open(&map.path)
+                .map(std::io::BufReader::new)
+                .map_err(anyhow::Error::from)
+                .and_then(|file| poi::visit(file, offset, size, area, &mut visitor))
+                .map_err(|e| {
+                    rmcp::ErrorData::internal_error(
+                        format!("cannot decode POIs in {}: {e:#}", map.path.display()),
+                        None,
+                    )
+                })?;
+            if result.is_break() {
+                return Ok(());
+            }
         }
     }
-    Ok(pois)
+    Ok(())
 }
 
 fn load_addresses(maps: &[MapFile]) -> anyhow::Result<Addresses> {
@@ -699,7 +731,6 @@ async fn main() -> anyhow::Result<()> {
     );
     MapServer {
         maps,
-        pois: OnceLock::new(),
         addresses: OnceLock::new(),
         routes: OnceLock::new(),
     }

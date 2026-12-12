@@ -71,10 +71,16 @@ only read text blocks. The local transport remains MCP over stdio.
   `{"details":true}` to decode routing and transit data and include coverage
   counts and `route_types` (accepted filter values by profile).
 
-Startup reads only the top-level OBF directory. POI, address, and routing
-data are loaded separately on first use and retained for the life of the
-server. Each loader still reads full sections, so a fast startup does not
-make world-sized OBF files practical for queries yet.
+Startup reads only the top-level OBF directory. Nearby POI searches use
+the on-disk spatial index to decode relevant tiles one at a time. POI name
+and Wikipedia searches stream tiles without retaining the full dataset.
+Address and routing data still load full sections on first use and retain
+their decoded data for the life of the server.
+
+The goal for all map data, including addresses, roads, and transit, is to
+read only the blocks needed for a query, without loading entire datasets
+into RAM. Frequently reused blocks can be retained in a shared cache with
+a fixed maximum memory budget. The bounded cache is not implemented yet.
 - `search_addresses`, `search_pois`, and `nearby_pois`: `hits` is an
   array, empty when there are no matches. Nearby hits include `distance_m`.
 - `reverse_geocode`: `hit` is an address with `distance_m`, or `null`.
