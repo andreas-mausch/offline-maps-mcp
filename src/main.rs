@@ -719,16 +719,21 @@ fn load_routes(maps: &[MapFile]) -> anyhow::Result<Routes> {
         let mut counts = Coverage::default();
         let mut transit = transit::Coverage::default();
         for &section in map.sections.iter().filter(|s| matches!(s.0, 4 | 9)) {
-            let bytes = map.read(section)?;
             match section.0 {
-                4 => transit
-                    .read(&bytes)
-                    .and_then(|()| transit::read_lines(&bytes, &mut lines)),
-                _ => routing::inspect(&bytes, &mut graph).map(|(blocks, roads, restrictions)| {
-                    counts.routing_blocks += blocks;
-                    counts.routing_roads += roads;
-                    counts.encoded_turn_restrictions += restrictions;
-                }),
+                4 => transit::read_section(
+                    &mut std::io::BufReader::new(std::fs::File::open(&map.path)?),
+                    section.1,
+                    section.2,
+                    &mut transit,
+                    &mut lines,
+                ),
+                _ => routing::inspect(&map.read(section)?, &mut graph).map(
+                    |(blocks, roads, restrictions)| {
+                        counts.routing_blocks += blocks;
+                        counts.routing_roads += roads;
+                        counts.encoded_turn_restrictions += restrictions;
+                    },
+                ),
             }
             .with_context(|| {
                 format!(

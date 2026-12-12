@@ -275,47 +275,77 @@ impl Stop {
     }
 }
 
-pub fn read_lines(section: &[u8], lines: &mut Vec<Line>) -> Result<()> {
+pub fn read_section(
+    input: &mut (impl std::io::Read + std::io::Seek),
+    start: u64,
+    size: u64,
+    coverage: &mut Coverage,
+    lines: &mut Vec<Line>,
+) -> Result<()> {
+    use crate::poi::{Field, bytes, next};
+    use std::io::SeekFrom;
     const ROUTE_TYPE_FIELD: u64 = 3;
     let mut strings = Vec::new();
-    for field in fields(section) {
-        if let (9, Value::Bytes(table)) = field? {
-            for field in fields(table) {
-                if let (1, Value::Bytes(s)) = field? {
-                    strings.push(std::str::from_utf8(s)?);
+    input.seek(SeekFrom::Start(start))?;
+    while let Some((field, value)) = next(input, start + size, None)? {
+        if let Field::Block(pos, len) = value {
+            if field == 9 {
+                while let Some((field, value)) = next(input, pos + len, None)? {
+                    if let Field::Block(offset, size) = value {
+                        if field == 1 {
+                            strings.push(String::from_utf8(bytes(input, size)?)?);
+                        }
+                        input.seek(SeekFrom::Start(offset + size))?;
+                    }
                 }
             }
+            input.seek(SeekFrom::Start(pos + len))?;
         }
     }
-    for field in fields(section) {
-        let (3, Value::Bytes(routes)) = field? else {
+    input.seek(SeekFrom::Start(start))?;
+    while let Some((field, value)) = next(input, start + size, None)? {
+        let Field::Block(pos, len) = value else {
             continue;
         };
-        for field in fields(routes) {
-            let (6, Value::Bytes(route)) = field? else {
+        if field != 3 {
+            input.seek(SeekFrom::Start(pos + len))?;
+            continue;
+        }
+        while let Some((field, value)) = next(input, pos + len, None)? {
+            let Field::Block(offset, size) = value else {
                 continue;
             };
+            if field != 6 {
+                input.seek(SeekFrom::Start(offset + size))?;
+                continue;
+            }
+            let route = bytes(input, size)?;
             let (mut x, mut y) = (0, 0);
             let mut reference = "";
             let mut mode = None;
             let mut stops = Vec::new();
-            for field in fields(route) {
+            let (mut has_stops, mut has_schedule) = (false, false);
+            for field in fields(&route) {
                 match field? {
                     (ROUTE_TYPE_FIELD, Value::Number(n)) => {
                         mode = strings
                             .get(usize::try_from(n)?)
-                            .copied()
+                            .map(String::as_str)
                             .filter(|s| !s.is_empty())
                     }
                     (5, Value::Bytes(s)) => reference = std::str::from_utf8(s)?,
                     (15, Value::Bytes(stop)) => {
+                        has_stops = true;
                         let mut name = "";
                         for field in fields(stop) {
                             match field? {
                                 (2, Value::Number(n)) => x += crate::poi::signed(n)?,
                                 (3, Value::Number(n)) => y += crate::poi::signed(n)?,
                                 (6, Value::Number(n)) => {
-                                    name = strings.get(usize::try_from(n)?).copied().unwrap_or("")
+                                    name = strings
+                                        .get(usize::try_from(n)?)
+                                        .map(String::as_str)
+                                        .unwrap_or("")
                                 }
                                 _ => {}
                             }
@@ -334,9 +364,13 @@ pub fn read_lines(section: &[u8], lines: &mut Vec<Line>) -> Result<()> {
                                 .to_degrees(),
                         });
                     }
+                    (18, Value::Bytes(_)) => has_schedule = true,
                     _ => {}
                 }
             }
+            coverage.routes += 1;
+            coverage.with_stops += usize::from(has_stops);
+            coverage.with_schedule += usize::from(has_schedule);
             if !reference.is_empty() && stops.len() >= 2 {
                 lines.push(Line {
                     reference: reference.to_owned(),
@@ -347,33 +381,6 @@ pub fn read_lines(section: &[u8], lines: &mut Vec<Line>) -> Result<()> {
         }
     }
     Ok(())
-}
-
-impl Coverage {
-    pub fn read(&mut self, section: &[u8]) -> Result<()> {
-        for field in fields(section) {
-            let (3, Value::Bytes(routes)) = field? else {
-                continue;
-            };
-            for field in fields(routes) {
-                let (6, Value::Bytes(route)) = field? else {
-                    continue;
-                };
-                let (mut stops, mut schedule) = (false, false);
-                for field in fields(route) {
-                    match field? {
-                        (15, Value::Bytes(_)) => stops = true,
-                        (18, Value::Bytes(_)) => schedule = true,
-                        _ => {}
-                    }
-                }
-                self.routes += 1;
-                self.with_stops += usize::from(stops);
-                self.with_schedule += usize::from(schedule);
-            }
-        }
-        Ok(())
-    }
 }
 
 #[cfg(test)]
@@ -425,9 +432,15 @@ mod tests {
     #[test]
     fn counts_routes_separately_from_stop_and_schedule_fields() {
         let mut coverage = Coverage::default();
-        coverage
-            .read(&[26, 9, 50, 5, 122, 0, 146, 1, 0, 50, 0])
-            .unwrap();
+        let section = [26, 9, 50, 5, 122, 0, 146, 1, 0, 50, 0];
+        read_section(
+            &mut std::io::Cursor::new(section),
+            0,
+            section.len() as u64,
+            &mut coverage,
+            &mut Vec::new(),
+        )
+        .unwrap();
         assert_eq!(
             (coverage.routes, coverage.with_stops, coverage.with_schedule),
             (2, 1, 1)
