@@ -32,7 +32,7 @@ stored in that map. The server does not fetch linked images or pages.
 Set `HAMBURG_WIKI_OBF` to the extracted file when running the ignored
 integration tests alongside `HAMBURG_OBF`.
 
-`experimental_route` finds the shortest graph path between mapped
+`route` finds the shortest road graph path between mapped
 vertices within 100 metres of the supplied endpoints. For example,
 from the Michel towards a nearby road west of Hamburg City Hall:
 
@@ -44,7 +44,7 @@ The optional `profile` is `car` (default), `bicycle`, or `foot`.
 These are basic static access profiles, not navigation. Conditional
 access and turn restrictions are not checked.
 
-Use `direct_transit` for direct lines and `transfer_transit` for a
-single change at stops with identical mapped coordinates. Both use
-`start_lat`, `start_lon`, `end_lat`, and `end_lon`, and look for stops
-within 800 metres of each endpoint. Neither checks service times.
+Set `profile` to `transit` for public transport. The same endpoint
+parameters apply. It prefers a direct line and otherwise tries one
+change at stops with identical mapped coordinates. It looks for stops
+within 800 metres of each endpoint and does not check service times.

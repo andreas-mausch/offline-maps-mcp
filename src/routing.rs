@@ -51,6 +51,7 @@ pub enum Profile {
     Car,
     Bicycle,
     Foot,
+    Transit,
 }
 
 #[derive(Default)]
@@ -61,12 +62,13 @@ pub struct Graphs {
 }
 
 impl Graphs {
-    pub fn get(&self, profile: Profile) -> &Graph {
-        match profile {
+    pub fn get(&self, profile: Profile) -> Option<&Graph> {
+        Some(match profile {
             Profile::Car => &self.car,
             Profile::Bicycle => &self.bicycle,
             Profile::Foot => &self.foot,
-        }
+            Profile::Transit => return None,
+        })
     }
 }
 

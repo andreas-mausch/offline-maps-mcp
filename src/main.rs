@@ -18,41 +18,9 @@ struct MapServer {
 #[tool_router]
 impl MapServer {
     #[tool(
-        description = "Find a transit itinerary with one change at a shared mapped stop; no timetable checks"
+        description = "Find an offline route for car, bicycle, foot, or transit. Road turn restrictions and transit schedules are not checked."
     )]
-    fn transfer_transit(
-        &self,
-        rmcp::handler::server::wrapper::Parameters(q): rmcp::handler::server::wrapper::Parameters<
-            TransitQuery,
-        >,
-    ) -> String {
-        transit::one_transfer(
-            &self.lines,
-            (q.start_lat, q.start_lon),
-            (q.end_lat, q.end_lon),
-        )
-        .unwrap_or_else(|| "No connection with one change at a shared mapped stop".into())
-    }
-    #[tool(
-        description = "Find a direct public transport line from OBF, without schedules or transfers"
-    )]
-    fn direct_transit(
-        &self,
-        rmcp::handler::server::wrapper::Parameters(q): rmcp::handler::server::wrapper::Parameters<
-            TransitQuery,
-        >,
-    ) -> String {
-        transit::direct(
-            &self.lines,
-            (q.start_lat, q.start_lon),
-            (q.end_lat, q.end_lon),
-        )
-        .unwrap_or_else(|| "No direct line with stops within 800 m of both endpoints".into())
-    }
-    #[tool(
-        description = "Experimental shortest path for car, bicycle, or foot; turn restrictions are not checked"
-    )]
-    fn experimental_route(
+    fn route(
         &self,
         rmcp::handler::server::wrapper::Parameters(q): rmcp::handler::server::wrapper::Parameters<
             RouteQuery,
@@ -66,11 +34,16 @@ impl MapServer {
                 ));
             }
         }
-        let Some((meters, points)) = self
-            .graph
-            .get(q.profile)
-            .route((q.start_lat, q.start_lon), (q.end_lat, q.end_lon))
-        else {
+        let start = (q.start_lat, q.start_lon);
+        let end = (q.end_lat, q.end_lon);
+        let Some(graph) = self.graph.get(q.profile) else {
+            return Ok(transit::direct(&self.lines, start, end)
+                .or_else(|| transit::one_transfer(&self.lines, start, end))
+                .unwrap_or_else(|| {
+                    "No transit connection found with at most one transfer".into()
+                }));
+        };
+        let Some((meters, points)) = graph.route(start, end) else {
             return Ok("No connected route between vertices within 100 m of the endpoints".into());
         };
         let geometry = points
@@ -235,14 +208,6 @@ impl MapServer {
 #[derive(serde::Deserialize, rmcp::schemars::JsonSchema)]
 struct PoiQuery {
     query: String,
-}
-
-#[derive(serde::Deserialize, schemars::JsonSchema)]
-struct TransitQuery {
-    start_lat: f64,
-    start_lon: f64,
-    end_lat: f64,
-    end_lon: f64,
 }
 
 #[derive(serde::Deserialize, schemars::JsonSchema)]
