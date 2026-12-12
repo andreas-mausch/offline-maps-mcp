@@ -176,11 +176,57 @@ pub fn itineraries(
             }
         }
     }
+    // For each remaining ride budget, record the last possible alighting
+    // index. Assume every eligible transfer and egress walk succeeds: this
+    // overapproximates reachability without loading a foot graph.
+    let mut reachable = vec![
+        lines
+            .iter()
+            .map(|line| {
+                line.stops
+                    .iter()
+                    .rposition(|s| !s.name.is_empty() && gap(end, s.point()) <= MAX_ENDPOINT_METERS)
+            })
+            .collect::<Vec<_>>(),
+    ];
+    for _ in 1..MAX_RIDES {
+        let previous = reachable.last().unwrap();
+        let mut current = previous.clone();
+        for (l, line) in lines
+            .iter()
+            .enumerate()
+            .filter(|(_, l)| filters.allows(l.mode()))
+        {
+            let start = previous[l].map_or(1, |exit| exit + 1);
+            for (exit, stop) in line
+                .stops
+                .iter()
+                .enumerate()
+                .skip(start)
+                .rev()
+                .filter(|(_, s)| !s.name.is_empty())
+            {
+                if by_name[stop.name.as_str()].iter().any(|&(other, board)| {
+                    previous[other].is_some_and(|exit| board < exit)
+                        && lines[other].reference != line.reference
+                        && gap(stop.point(), lines[other].stops[board].point())
+                            <= MAX_TRANSFER_METERS
+                }) {
+                    current[l] = Some(exit);
+                    break;
+                }
+            }
+        }
+        reachable.push(current);
+    }
     let mut winners: Vec<Path> = Vec::new();
     for count in 1..=MAX_RIDES {
         let mut next = BTreeMap::<_, Path>::new();
         let mut best: Option<Path> = None;
         for ((l, board), path) in frontier {
+            if reachable[MAX_RIDES - count][l].is_none_or(|exit| board >= exit) {
+                continue;
+            }
             if winners
                 .last()
                 .is_some_and(|p| path.walking_m >= p.walking_m)
@@ -221,6 +267,7 @@ pub fn itineraries(
                 for &(other, index) in &by_name[stop.name.as_str()] {
                     let target = &lines[other].stops[index];
                     if lines[other].reference == line.reference
+                        || reachable[MAX_RIDES - count - 1][other].is_none_or(|exit| index >= exit)
                         || index + 1 == lines[other].stops.len()
                         || gap(stop.point(), target.point()) > MAX_TRANSFER_METERS
                     {
