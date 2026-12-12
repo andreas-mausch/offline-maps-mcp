@@ -5,3 +5,5 @@ edition = "2024"
 
 [dependencies]
 anyhow = "1"
+rmcp = { version = "3.5.1", features = ["transport-io"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
