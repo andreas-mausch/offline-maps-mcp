@@ -159,7 +159,13 @@ struct MapServer {
     poi_cache: poi::TileCache,
     maps: Vec<MapFile>,
     addresses: Deferred<Addresses>,
+    reverse_index: Deferred<Vec<Vec<address::StreetIndexRef>>>,
     routes: Deferred<Routes>,
+}
+
+enum MapBlock {
+    Poi(Vec<poi::Poi>),
+    Address(Vec<address::Address>),
 }
 
 type Deferred<T> = OnceLock<anyhow::Result<T>>;
@@ -184,7 +190,6 @@ impl MapFile {
 
 struct Addresses {
     addresses: Vec<address::Address>,
-    latitudes: Vec<usize>,
     names: address::NameIndex,
 }
 
@@ -380,29 +385,52 @@ impl MapServer {
                 None,
             ));
         }
-        // Great-circle distance is at least the north–south separation.
-        let span = (q.radius_m / EARTH_RADIUS_M).to_degrees() + 1e-9;
-        let data = deferred(&self.addresses, || load_addresses(&self.maps))?;
-        let first = data
-            .latitudes
-            .partition_point(|&i| data.addresses[i].lat < q.lat - span);
-        let last = data
-            .latitudes
-            .partition_point(|&i| data.addresses[i].lat <= q.lat + span);
-        Ok(Json(Match {
-            hit: data.latitudes[first..last]
-                .iter()
-                .filter_map(|&i| {
-                    let a = &data.addresses[i];
+        let index = deferred(&self.reverse_index, || load_reverse_index(&self.maps))?;
+        let area = poi::Area::around(q.lat, q.lon, q.radius_m);
+        let mut hit: Option<Nearby<AddressHit>> = None;
+        for (i, (map, streets)) in self.maps.iter().zip(index).enumerate() {
+            let mut file = None;
+            for street in streets.iter().filter(|s| s.intersects(&area)) {
+                let key = (i, street.offset);
+                let block = if let Some(block) = self.poi_cache.get(&key) {
+                    block
+                } else {
+                    let addresses = (|| -> anyhow::Result<_> {
+                        if file.is_none() {
+                            file = Some(std::io::BufReader::new(std::fs::File::open(&map.path)?));
+                        }
+                        street.read(file.as_mut().unwrap())
+                    })()
+                    .map_err(|e| {
+                        rmcp::ErrorData::internal_error(
+                            format!("cannot read addresses in {}: {e:#}", map.path.display()),
+                            None,
+                        )
+                    })?;
+                    let weight = addresses.capacity() * size_of::<address::Address>()
+                        + addresses
+                            .iter()
+                            .map(|a| a.label.capacity() + a.postcode.capacity() + a.city.len())
+                            .sum::<usize>();
+                    let block = std::sync::Arc::new(MapBlock::Address(addresses));
+                    self.poi_cache.insert(key, block.clone(), weight);
+                    block
+                };
+                let MapBlock::Address(addresses) = &*block else {
+                    unreachable!()
+                };
+                for a in addresses {
                     let d = distance(q.lat, q.lon, a.lat, a.lon);
-                    (d <= q.radius_m).then_some((d, i, a))
-                })
-                .min_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)))
-                .map(|(distance_m, _, a)| Nearby {
-                    place: a.into(),
-                    distance_m,
-                }),
-        }))
+                    if d <= q.radius_m && hit.as_ref().is_none_or(|h| d < h.distance_m) {
+                        hit = Some(Nearby {
+                            place: a.into(),
+                            distance_m: d,
+                        });
+                    }
+                }
+            }
+        }
+        Ok(Json(Match { hit }))
     }
     #[tool(
         description = "Find all local POIs of an exact subtype within a radius in metres, nearest first"
@@ -641,13 +669,21 @@ fn load_addresses(maps: &[MapFile]) -> anyhow::Result<Addresses> {
                 .with_context(|| format!("cannot decode addresses in {}", map.path.display()))?;
         }
     }
-    let mut latitudes: Vec<_> = (0..addresses.len()).collect();
-    latitudes.sort_unstable_by(|&a, &b| addresses[a].lat.total_cmp(&addresses[b].lat));
-    Ok(Addresses {
-        addresses,
-        latitudes,
-        names,
-    })
+    Ok(Addresses { addresses, names })
+}
+
+fn load_reverse_index(maps: &[MapFile]) -> anyhow::Result<Vec<Vec<address::StreetIndexRef>>> {
+    maps.iter()
+        .map(|map| {
+            let mut streets = Vec::new();
+            let mut file = std::io::BufReader::new(std::fs::File::open(&map.path)?);
+            for &(_, offset, size) in map.sections.iter().filter(|s| s.0 == 7) {
+                address::index_streets(&mut file, offset, size, &mut streets)
+                    .with_context(|| format!("cannot index addresses in {}", map.path.display()))?;
+            }
+            Ok(streets)
+        })
+        .collect()
 }
 
 fn load_routes(maps: &[MapFile]) -> anyhow::Result<Routes> {
@@ -745,6 +781,7 @@ async fn main() -> anyhow::Result<()> {
         poi_cache: cache::Cache::new(64 * 1024 * 1024),
         maps,
         addresses: OnceLock::new(),
+        reverse_index: OnceLock::new(),
         routes: OnceLock::new(),
     }
     .serve(rmcp::transport::stdio())

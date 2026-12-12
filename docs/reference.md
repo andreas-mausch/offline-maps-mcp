@@ -74,12 +74,15 @@ only read text blocks. The local transport remains MCP over stdio.
 Startup reads only the top-level OBF directory. Nearby POI searches use
 the on-disk spatial index to decode relevant tiles one at a time. POI name
 and Wikipedia searches stream tiles without retaining the full dataset.
-Address and routing data still load full sections on first use and retain
-their decoded data for the life of the server.
+Reverse geocoding builds a street bounding-box index on first use by
+scanning one OBF `StreetIndex` record at a time. It retains offsets and
+computed address bounds, not the decoded address list, and only reloads
+records whose address bounds intersect the query area.
+Address name search and routing still load full sections on first use.
 
 The goal for all map data, including addresses, roads, and transit, is to
 read only the blocks needed for a query, without loading entire datasets
-into RAM. Nearby POI searches share an LRU cache for decoded tiles with a
+into RAM. Nearby POI searches and reverse geocoding share an LRU cache with a
 64 MiB budget based on estimated allocation sizes. This budget does not
 cap total process memory or memory used by active queries. Global POI and
 Wikipedia scans bypass the cache so they do not evict local tiles.

@@ -1,5 +1,6 @@
 use crate::poi::{Value, fields, signed};
 use anyhow::{Result, ensure};
+use std::io::{Read, Seek, SeekFrom};
 use std::sync::Arc;
 use std::{collections::HashMap, ops::Range};
 
@@ -144,6 +145,124 @@ pub struct Address {
     pub lon: f64,
 }
 
+/// Location of an OBF `StreetIndex` record and its computed address bounds.
+pub struct StreetIndexRef {
+    pub offset: u64,
+    size: u64,
+    city: Arc<str>,
+    x: i64,
+    y: i64,
+    south: f64,
+    north: f64,
+    west: f64,
+    east: f64,
+}
+
+impl StreetIndexRef {
+    pub fn intersects(&self, area: &crate::poi::Area) -> bool {
+        area.intersects_coordinates(self.south, self.north, self.west, self.east)
+    }
+
+    pub fn read(&self, input: &mut (impl Read + Seek)) -> Result<Vec<Address>> {
+        input.seek(SeekFrom::Start(self.offset))?;
+        let mut addresses = Vec::new();
+        read_street(
+            &crate::poi::bytes(input, self.size)?,
+            &self.city,
+            self.x,
+            self.y,
+            &mut addresses,
+        )?;
+        Ok(addresses)
+    }
+}
+
+pub fn index_streets(
+    input: &mut (impl Read + Seek),
+    offset: u64,
+    size: u64,
+    result: &mut Vec<StreetIndexRef>,
+) -> Result<()> {
+    use crate::poi::{Field, bytes, next};
+    input.seek(SeekFrom::Start(offset))?;
+    while let Some((field, value)) = next(input, offset + size, false)? {
+        let Field::Block(pos, len) = value else {
+            continue;
+        };
+        if field == field::INDEX_CITY_GROUP {
+            let mut cities = Vec::new();
+            let mut blocks = Vec::new();
+            while let Some((field, value)) = next(input, pos + len, false)? {
+                let Field::Block(start, size) = value else {
+                    continue;
+                };
+                match field {
+                    field::GROUP_CITY => cities.push(read_city(&bytes(input, size)?)?),
+                    field::GROUP_CITY_BLOCK => blocks.push((start, size)),
+                    _ => {}
+                }
+                input.seek(SeekFrom::Start(start + size))?;
+            }
+            ensure!(
+                cities.len() == blocks.len(),
+                "address cities and blocks do not match"
+            );
+            for ((city, x, y), (start, size)) in cities.into_iter().zip(blocks) {
+                input.seek(SeekFrom::Start(start))?;
+                while let Some((field, value)) = next(input, start + size, false)? {
+                    let Field::Block(offset, size) = value else {
+                        continue;
+                    };
+                    if field == field::BLOCK_STREET {
+                        let mut addresses = Vec::new();
+                        read_street(&bytes(input, size)?, &city, x, y, &mut addresses)?;
+                        if let Some(first) = addresses.first() {
+                            let mut block = StreetIndexRef {
+                                offset,
+                                size,
+                                city: city.clone(),
+                                x,
+                                y,
+                                south: first.lat,
+                                north: first.lat,
+                                west: first.lon,
+                                east: first.lon,
+                            };
+                            for a in &addresses {
+                                block.south = block.south.min(a.lat);
+                                block.north = block.north.max(a.lat);
+                                block.west = block.west.min(a.lon);
+                                block.east = block.east.max(a.lon);
+                            }
+                            result.push(block);
+                        }
+                    }
+                    input.seek(SeekFrom::Start(offset + size))?;
+                }
+            }
+        }
+        input.seek(SeekFrom::Start(pos + len))?;
+    }
+    Ok(())
+}
+
+fn read_city(city: &[u8]) -> Result<(Arc<str>, i64, i64)> {
+    let (mut name, mut x, mut y) = ("", 0, 0);
+    for field in fields(city) {
+        match field? {
+            (field::CITY_NAME, Value::Bytes(s)) => name = std::str::from_utf8(s)?,
+            (field::CITY_X, Value::Number(n)) => {
+                x = i64::from(u32::try_from(n)? >> CITY_TO_ADDRESS_SHIFT)
+            }
+            (field::CITY_Y, Value::Number(n)) => {
+                y = i64::from(u32::try_from(n)? >> CITY_TO_ADDRESS_SHIFT)
+            }
+            _ => {}
+        }
+    }
+    Ok((name.into(), x, y))
+}
+
 pub fn read(bytes: &[u8], result: &mut Vec<Address>, index: &mut NameIndex) -> Result<()> {
     let mut streets = HashMap::new();
     for field in fields(bytes) {
@@ -164,20 +283,7 @@ pub fn read(bytes: &[u8], result: &mut Vec<Address>, index: &mut NameIndex) -> R
             "address cities and blocks do not match"
         );
         for (city, block) in cities.into_iter().zip(blocks) {
-            let (mut name, mut x, mut y) = ("", 0, 0);
-            for field in fields(city) {
-                match field? {
-                    (field::CITY_NAME, Value::Bytes(s)) => name = std::str::from_utf8(s)?,
-                    (field::CITY_X, Value::Number(n)) => {
-                        x = i64::from(u32::try_from(n)? >> CITY_TO_ADDRESS_SHIFT)
-                    }
-                    (field::CITY_Y, Value::Number(n)) => {
-                        y = i64::from(u32::try_from(n)? >> CITY_TO_ADDRESS_SHIFT)
-                    }
-                    _ => {}
-                }
-            }
-            let name: Arc<str> = name.into();
+            let (name, x, y) = read_city(city)?;
             for field in fields(block) {
                 if let (field::BLOCK_STREET, Value::Bytes(street)) = field? {
                     let start = result.len();

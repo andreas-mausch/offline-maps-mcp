@@ -3,7 +3,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::ops::ControlFlow;
 use std::sync::Arc;
 
-pub type TileCache = crate::cache::Cache<(usize, u64), Vec<Poi>>;
+pub type TileCache = crate::cache::Cache<(usize, u64), crate::MapBlock>;
 
 pub(crate) enum Value<'a> {
     Number(u64),
@@ -133,7 +133,7 @@ impl Tables {
     }
 }
 
-enum Field {
+pub(crate) enum Field {
     Number(u64),
     Block(u64, u64),
 }
@@ -149,7 +149,11 @@ fn fixed_length(input: &mut impl Read) -> Result<u64> {
     Ok((u64::from(high & 0x7fff_ffff) << 32) | u64::from(u32::from_be_bytes(bytes)))
 }
 
-fn next(input: &mut (impl Read + Seek), end: u64, in_box: bool) -> Result<Option<(u64, Field)>> {
+pub(crate) fn next(
+    input: &mut (impl Read + Seek),
+    end: u64,
+    in_box: bool,
+) -> Result<Option<(u64, Field)>> {
     if input.stream_position()? == end {
         return Ok(None);
     }
@@ -180,7 +184,7 @@ fn next(input: &mut (impl Read + Seek), end: u64, in_box: bool) -> Result<Option
     )))
 }
 
-fn bytes(input: &mut impl Read, size: u64) -> Result<Vec<u8>> {
+pub(crate) fn bytes(input: &mut impl Read, size: u64) -> Result<Vec<u8>> {
     let mut result = Vec::new();
     input.take(size).read_to_end(&mut result)?;
     ensure!(result.len() as u64 == size, "truncated POI block");
@@ -188,6 +192,8 @@ fn bytes(input: &mut impl Read, size: u64) -> Result<Vec<u8>> {
 }
 
 pub struct Area {
+    lat: f64,
+    angular: f64,
     north: f64,
     south: f64,
     lon: f64,
@@ -204,11 +210,21 @@ impl Area {
             (angular / max_lat.to_radians().cos()).min(180.0)
         };
         Self {
+            lat,
+            angular,
             north: mercator_y(lat + angular),
             south: mercator_y(lat - angular),
             lon,
             span,
         }
+    }
+
+    pub fn intersects_coordinates(&self, south: f64, north: f64, west: f64, east: f64) -> bool {
+        south <= self.lat + self.angular
+            && north >= self.lat - self.angular
+            && [-360.0, 0.0, 360.0].iter().any(|shift| {
+                west + shift <= self.lon + self.span && east + shift >= self.lon - self.span
+            })
     }
 
     fn intersects(&self, x: i64, y: i64, zoom: u32) -> bool {
@@ -232,6 +248,14 @@ fn mercator_y(lat: f64) -> f64 {
         return f64::INFINITY;
     }
     (1.0 - lat.to_radians().tan().asinh() / std::f64::consts::PI) / 2.0
+}
+
+#[cfg(test)]
+#[test]
+fn geographic_bounds_wrap_at_the_antimeridian() {
+    let area = Area::around(0.0, 179.9999, 100.0);
+    assert!(area.intersects_coordinates(0.0, 0.0, -179.9999, -179.9999));
+    assert!(!area.intersects_coordinates(0.0, 0.0, 0.0, 0.0));
 }
 
 #[cfg(test)]
@@ -340,7 +364,10 @@ pub fn visit(
                     if let Some((cache, key)) = cache.zip(key).map(|((cache, _), key)| (cache, key))
                         && let Some(tile) = cache.get(&key)
                     {
-                        if visit(&tile).is_break() {
+                        let crate::MapBlock::Poi(tile) = &*tile else {
+                            unreachable!()
+                        };
+                        if visit(tile).is_break() {
                             return Ok(ControlFlow::Break(()));
                         }
                         continue;
@@ -352,11 +379,16 @@ pub fn visit(
                         data >= pos && data <= end && size <= end - data,
                         "invalid POI tile length"
                     );
-                    let tile = Arc::new(tables.decode(&bytes(&mut input, size)?)?);
+                    let tile = tables.decode(&bytes(&mut input, size)?)?;
+                    let weight = tile_heap_bytes(&tile);
+                    let block = Arc::new(crate::MapBlock::Poi(tile));
                     if let (Some((cache, _)), Some(key)) = (cache, key) {
-                        cache.insert(key, Arc::clone(&tile), tile_heap_bytes(&tile));
+                        cache.insert(key, Arc::clone(&block), weight);
                     }
-                    if visit(&tile).is_break() {
+                    let crate::MapBlock::Poi(tile) = &*block else {
+                        unreachable!()
+                    };
+                    if visit(tile).is_break() {
                         return Ok(ControlFlow::Break(()));
                     }
                 }
