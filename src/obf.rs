@@ -1,6 +1,48 @@
 use anyhow::{Result, ensure};
 use std::io::{Read, Seek, SeekFrom};
 
+/// Track the logical cursor so field boundaries do not incur a syscall.
+pub struct Reader<R> {
+    inner: std::io::BufReader<R>,
+    position: u64,
+}
+
+impl<R: Read + Seek> Reader<R> {
+    pub fn new(mut input: R) -> std::io::Result<Self> {
+        let position = input.stream_position()?;
+        Ok(Self {
+            inner: std::io::BufReader::new(input),
+            position,
+        })
+    }
+}
+
+impl<R: Read> Read for Reader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.position += n as u64;
+        Ok(n)
+    }
+}
+
+impl<R: Read + Seek> Seek for Reader<R> {
+    fn seek(&mut self, from: SeekFrom) -> std::io::Result<u64> {
+        if let SeekFrom::Start(target) = from
+            && let Ok(delta) = i64::try_from(i128::from(target) - i128::from(self.position))
+        {
+            self.inner.seek_relative(delta)?;
+            self.position = target;
+        } else {
+            self.position = self.inner.seek(from)?;
+        }
+        Ok(self.position)
+    }
+
+    fn stream_position(&mut self) -> std::io::Result<u64> {
+        Ok(self.position)
+    }
+}
+
 pub(crate) fn varint(input: &mut impl Read) -> Result<u64> {
     let mut value = 0;
     for shift in (0..64).step_by(7) {
@@ -92,6 +134,19 @@ pub fn inspect(mut input: impl Read + Seek) -> Result<Directory> {
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    #[test]
+    fn buffered_reader_tracks_logical_position() {
+        let mut reader = Reader::new(Cursor::new([10, 20, 30, 40])).unwrap();
+        assert_eq!(fixed::<1>(&mut reader).unwrap(), [10]);
+        assert_eq!(reader.stream_position().unwrap(), 1);
+        reader.seek(SeekFrom::Start(3)).unwrap();
+        assert_eq!(fixed::<1>(&mut reader).unwrap(), [40]);
+        reader.seek(SeekFrom::Start(1)).unwrap();
+        assert_eq!(fixed::<1>(&mut reader).unwrap(), [20]);
+        reader.seek(SeekFrom::End(-1)).unwrap();
+        assert_eq!(reader.stream_position().unwrap(), 3);
+    }
 
     #[test]
     fn indexes_payload_without_decoding_it() {

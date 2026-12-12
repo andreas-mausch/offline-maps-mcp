@@ -218,7 +218,7 @@ impl MapServer {
         for map in &self.maps {
             for &(_, offset, size) in map.sections.iter().filter(|s| s.0 == 9) {
                 routing::inspect(
-                    &mut std::io::BufReader::new(std::fs::File::open(&map.path)?),
+                    &mut obf::Reader::new(std::fs::File::open(&map.path)?)?,
                     offset,
                     size,
                     &mut graphs,
