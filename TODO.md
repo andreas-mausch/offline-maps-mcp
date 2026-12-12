@@ -3,6 +3,9 @@
 ## Open
 
 - Read routing data and test profiles and turn restrictions.
+- Add timetable-free public transport routing from OBF lines and stops.
+  Return boarding stops, line directions, transfers, and exit stops.
+  Do not require GTFS or infer service times from route topology.
 - Extend end-to-end tests and document fully offline operation.
 
 ## Done
