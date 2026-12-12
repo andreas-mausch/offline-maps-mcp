@@ -57,6 +57,7 @@ pub fn inspect(
     start: u64,
     size: u64,
     graph: &mut Graphs,
+    area: Option<(Point, Point)>,
 ) -> Result<(usize, usize, usize)> {
     let mut blocks = 0;
     let mut roads = 0;
@@ -91,6 +92,16 @@ pub fn inspect(
                     Bounds::default(),
                     0,
                     &mut |input, block| {
+                        if let Some((lo, hi)) = area {
+                            let b = block.bounds;
+                            if b.left - 16 > i64::from(hi.0)
+                                || b.right + 16 < i64::from(lo.0)
+                                || b.top - 16 > i64::from(hi.1)
+                                || b.bottom + 16 < i64::from(lo.1)
+                            {
+                                return Ok(());
+                            }
+                        }
                         roads += decode_block(
                             &block.read(input, end)?,
                             (block.bounds.left, block.bounds.top),
@@ -132,8 +143,38 @@ fn count_restrictions(block: &[u8]) -> Result<usize> {
     Ok(count)
 }
 
-type Point = (u32, u32);
+pub type Point = (u32, u32);
+pub const TILE_SIZE: u32 = 1 << 18;
+pub fn tile_origin(p: Point) -> Point {
+    (p.0 / TILE_SIZE * TILE_SIZE, p.1 / TILE_SIZE * TILE_SIZE)
+}
 pub type Coordinates = (f64, f64);
+
+pub fn search_area(start: Coordinates, end: Coordinates, padding: f64) -> ((u32, u32), (u32, u32)) {
+    let angular = (padding / crate::EARTH_RADIUS_M).to_degrees();
+    let north = start.0.max(end.0) + angular;
+    let south = start.0.min(end.0) - angular;
+    let span = angular / north.abs().max(south.abs()).min(89.999).to_radians().cos();
+    let west = start.1.min(end.1) - span;
+    let east = start.1.max(end.1) + span;
+    let x = |lon: f64| ((lon + 180.) / 360. * COORD_SCALE) as u32;
+    let y = |lat: f64| {
+        ((1. - lat
+            .clamp(-85.05112878, 85.05112878)
+            .to_radians()
+            .tan()
+            .asinh()
+            / std::f64::consts::PI)
+            / 2.
+            * COORD_SCALE) as u32
+    };
+    let (left, right) = if west < -180. || east > 180. || (start.1 - end.1).abs() > 180. {
+        (0, (1 << 31) - 1)
+    } else {
+        (x(west), x(east))
+    };
+    ((left, y(north)), (right, y(south)))
+}
 
 #[derive(
     Default, Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize, schemars::JsonSchema,
@@ -156,6 +197,13 @@ pub struct Graphs {
 }
 
 impl Graphs {
+    pub fn into_graph(self, profile: Profile) -> Graph {
+        match profile {
+            Profile::Car => self.car,
+            Profile::Bicycle => self.bicycle,
+            _ => self.foot,
+        }
+    }
     pub fn for_profile(profile: Profile) -> Self {
         Self {
             profile: Some(profile),
@@ -245,6 +293,7 @@ pub struct Graph {
     destinations: Vec<(Point, Option<Arc<str>>)>,
 }
 
+#[derive(Clone)]
 struct Edge {
     to: Point,
     label: RoadLabel,
@@ -318,6 +367,139 @@ pub struct RoadRoute {
 }
 
 impl Graph {
+    pub fn weight(&self) -> usize {
+        self.edges.capacity() * 48
+            + self
+                .edges
+                .values()
+                .map(|edges| {
+                    edges.capacity() * size_of::<Edge>()
+                        + edges
+                            .iter()
+                            .map(|e| {
+                                [&e.label.highway, &e.label.name, &e.label.reference]
+                                    .into_iter()
+                                    .flatten()
+                                    .map(|s| 32 + s.len())
+                                    .sum::<usize>()
+                            })
+                            .sum::<usize>()
+                })
+                .sum::<usize>()
+            + self.sources.capacity() * size_of::<Point>()
+            + self.destinations.capacity() * size_of::<(Point, Option<Arc<str>>)>()
+    }
+
+    pub fn snap(
+        &self,
+        target: Coordinates,
+        incoming: bool,
+        filters: &crate::filters::TypeFilters,
+    ) -> Option<Point> {
+        if incoming {
+            nearest(
+                self.destinations
+                    .iter()
+                    .filter(|(_, kind)| filters.allows(kind.as_deref()))
+                    .map(|e| e.0),
+                target,
+            )
+        } else {
+            nearest(
+                self.edges
+                    .iter()
+                    .filter(|(_, edges)| {
+                        edges
+                            .iter()
+                            .any(|e| filters.allows(e.label.highway.as_deref()))
+                    })
+                    .map(|(&p, _)| p),
+                target,
+            )
+        }
+    }
+
+    pub fn search(
+        start: Point,
+        end: Point,
+        limit: u64,
+        filters: &crate::filters::TypeFilters,
+        mut tile: impl FnMut(Point) -> Result<Arc<crate::MapBlock>>,
+    ) -> Result<Option<RoadRoute>> {
+        use std::{cmp::Reverse, collections::BinaryHeap};
+        let mut queue = BinaryHeap::from([Reverse((0, start))]);
+        let mut visited = HashMap::from([(start, (0, None::<(Point, Edge)>))]);
+        let mut current_tile = None;
+        while let Some(Reverse((cost, p))) = queue.pop() {
+            if visited[&p].0 != cost {
+                continue;
+            }
+            if p == end {
+                let mut path = Vec::new();
+                let mut vertices = vec![p];
+                let mut p = p;
+                while let Some((previous, edge)) = &visited[&p].1 {
+                    path.push(&edge.label);
+                    p = *previous;
+                    vertices.push(p);
+                }
+                path.reverse();
+                vertices.reverse();
+                let points: Vec<_> = vertices.iter().copied().map(coords).collect();
+                let mut error = None;
+                let steps = directions(&points, &path, |i| match tile(vertices[i]) {
+                    Ok(block) => {
+                        block
+                            .road()
+                            .crossings(vertices[i - 1], vertices[i], vertices[i + 1])
+                    }
+                    Err(e) => {
+                        error = Some(e);
+                        Vec::new()
+                    }
+                });
+                if let Some(e) = error {
+                    return Err(e);
+                }
+                return Ok(Some(RoadRoute {
+                    meters: cost as f64 / 1000.,
+                    points,
+                    directions: steps,
+                }));
+            }
+            ensure!(
+                visited.len() <= 1_000_000 && queue.len() <= 2_000_000,
+                "road search exceeded its memory budget"
+            );
+            let key = tile_origin(p);
+            if current_tile
+                .as_ref()
+                .is_none_or(|(previous, _)| *previous != key)
+            {
+                current_tile = Some((key, tile(key)?));
+            }
+            for edge in current_tile
+                .as_ref()
+                .unwrap()
+                .1
+                .road()
+                .edges
+                .get(&p)
+                .into_iter()
+                .flatten()
+                .filter(|e| filters.allows(e.label.highway.as_deref()))
+            {
+                let next = edge.to;
+                let candidate = cost + (meters(coords(p), coords(next)) * 1000.).round() as u64;
+                if candidate <= limit && visited.get(&next).is_none_or(|(old, _)| candidate < *old)
+                {
+                    visited.insert(next, (candidate, Some((p, edge.clone()))));
+                    queue.push(Reverse((candidate, next)));
+                }
+            }
+        }
+        Ok(None)
+    }
     fn index_vertices(&mut self) {
         self.sources = self.edges.keys().copied().collect();
         self.sources.sort_unstable();
@@ -349,6 +531,7 @@ impl Graph {
             .chain(self.metadata_types.iter().flatten().map(AsRef::as_ref))
     }
 
+    #[cfg(test)]
     pub fn route(
         &self,
         start: Coordinates,
@@ -558,7 +741,7 @@ fn meters(a: (f64, f64), b: (f64, f64)) -> f64 {
 fn directions(
     points: &[Coordinates],
     names: &[&RoadLabel],
-    crossings: impl Fn(usize) -> Vec<String>,
+    mut crossings: impl FnMut(usize) -> Vec<String>,
 ) -> Vec<Maneuver> {
     const STRAIGHT_THRESHOLD_DEG: f64 = 30.0;
     const U_TURN_THRESHOLD_DEG: f64 = 150.0;

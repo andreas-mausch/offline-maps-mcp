@@ -164,11 +164,84 @@ struct MapServer {
 }
 
 enum MapBlock {
+    Road(routing::Graph),
     Poi(Vec<poi::Poi>),
     Address(Vec<address::Address>),
 }
 
+impl MapBlock {
+    fn road(&self) -> &routing::Graph {
+        let Self::Road(graph) = self else {
+            unreachable!()
+        };
+        graph
+    }
+}
+
 impl MapServer {
+    fn road_area(
+        &self,
+        profile: routing::Profile,
+        area: (routing::Point, routing::Point),
+    ) -> anyhow::Result<routing::Graph> {
+        let mut graphs = routing::Graphs::for_profile(profile);
+        for map in &self.maps {
+            for &(_, offset, size) in map.sections.iter().filter(|s| s.0 == 9) {
+                routing::inspect(
+                    &mut std::io::BufReader::new(std::fs::File::open(&map.path)?),
+                    offset,
+                    size,
+                    &mut graphs,
+                    Some(area),
+                )?;
+            }
+        }
+        graphs.index_vertices();
+        Ok(graphs.into_graph(profile))
+    }
+
+    fn road_tile(
+        &self,
+        profile: routing::Profile,
+        p: routing::Point,
+    ) -> anyhow::Result<std::sync::Arc<MapBlock>> {
+        let p = routing::tile_origin(p);
+        let key = (
+            usize::MAX,
+            ((profile as u64) << 62) | ((p.0 as u64) << 31) | p.1 as u64,
+        );
+        if let Some(block) = self.poi_cache.get(&key) {
+            return Ok(block);
+        }
+        let d = routing::TILE_SIZE - 1;
+        let graph = self.road_area(profile, (p, (p.0 + d, p.1 + d)))?;
+        let weight = graph.weight();
+        let block = std::sync::Arc::new(MapBlock::Road(graph));
+        self.poi_cache.insert(key, block.clone(), weight);
+        Ok(block)
+    }
+
+    fn find_road(
+        &self,
+        profile: routing::Profile,
+        start: routing::Coordinates,
+        end: routing::Coordinates,
+        filters: &filters::TypeFilters,
+    ) -> anyhow::Result<Option<routing::RoadRoute>> {
+        let Some(a) = self
+            .road_area(profile, routing::search_area(start, start, 101.))?
+            .snap(start, false, filters)
+        else {
+            return Ok(None);
+        };
+        let Some(b) = self
+            .road_area(profile, routing::search_area(end, end, 101.))?
+            .snap(end, true, filters)
+        else {
+            return Ok(None);
+        };
+        routing::Graph::search(a, b, u64::MAX, filters, |p| self.road_tile(profile, p))
+    }
     fn cache_addresses(
         &self,
         key: (usize, u64),
@@ -241,35 +314,40 @@ impl MapServer {
                 None,
             ));
         }
-        let profile = if q.profile == routing::Profile::Transit {
-            routing::Profile::Foot
-        } else {
-            q.profile
-        };
+        let profile = routing::Profile::Foot;
         let mut cached = self.routes.lock().unwrap();
-        if cached.as_ref().is_none_or(|(loaded, _)| *loaded != profile) {
+        if q.profile == routing::Profile::Transit
+            && cached.as_ref().is_none_or(|(loaded, _)| *loaded != profile)
+        {
             *cached = None;
             let routes = load_routes(&self.maps, Some(profile))
                 .map_err(|e| rmcp::ErrorData::internal_error(format!("{e:#}"), None))?;
             *cached = Some((profile, routes));
         }
-        let routes = &cached.as_ref().unwrap().1;
         let transit = if matches!(q.profile, routing::Profile::Transit) {
             Some(deferred(&self.transit, || load_transit(&self.maps, true))?)
         } else {
             None
         };
-        let types = match q.profile {
-            routing::Profile::Car => &routes.types.car,
-            routing::Profile::Bicycle => &routes.types.bicycle,
-            routing::Profile::Foot => &routes.types.foot,
-            routing::Profile::Transit => &transit.unwrap().modes,
+        let inventory;
+        let types = if let Some(transit) = transit {
+            Some(&transit.modes)
+        } else if q.filters.is_some() {
+            inventory = load_routes(&self.maps, None)
+                .map_err(|e| rmcp::ErrorData::internal_error(format!("{e:#}"), None))?;
+            Some(match q.profile {
+                routing::Profile::Car => &inventory.types.car,
+                routing::Profile::Bicycle => &inventory.types.bicycle,
+                _ => &inventory.types.foot,
+            })
+        } else {
+            None
         };
         if let Some(value) = q
             .filters
             .iter()
             .flat_map(|filter| filter.values())
-            .find(|v| !types.contains(*v))
+            .find(|v| types.is_some_and(|types| !types.contains(*v)))
         {
             return Err(rmcp::ErrorData::invalid_params(
                 format!("Unknown route type {value:?}; call list_maps with details: true"),
@@ -281,22 +359,25 @@ impl MapServer {
             include: q.transit_modes,
             ..Default::default()
         });
-        let result = if let Some(graph) = routes.graph.get(q.profile) {
+        let result = if q.profile != routing::Profile::Transit {
             if legacy_used {
                 return Err(rmcp::ErrorData::invalid_params(
                     "transit_modes requires the transit profile",
                     None,
                 ));
             }
-            graph
-                .route(start, end, &filters)
+            self.find_road(q.profile, start, end, &filters)
+                .map_err(|e| rmcp::ErrorData::internal_error(format!("{e:#}"), None))?
                 .map(|route| RouteResult::Road {
                     distance_m: route.meters,
                     maneuvers: route.directions,
                     geometry: q.include_geometry.then_some(route.points),
                 })
         } else {
-            let foot = routes
+            let foot = cached
+                .as_ref()
+                .unwrap()
+                .1
                 .graph
                 .get(routing::Profile::Foot)
                 .expect("foot graph");
@@ -749,6 +830,7 @@ fn load_routes(maps: &[MapFile], profile: Option<routing::Profile>) -> anyhow::R
                 section.1,
                 section.2,
                 &mut graph,
+                None,
             )
             .map(|(blocks, roads, restrictions)| {
                 counts.routing_blocks += blocks;
