@@ -136,6 +136,17 @@ pub struct Graphs {
 }
 
 impl Graphs {
+    pub fn metadata_only() -> Self {
+        let graph = || Graph {
+            metadata_types: Some(Default::default()),
+            ..Default::default()
+        };
+        Self {
+            car: graph(),
+            bicycle: graph(),
+            foot: graph(),
+        }
+    }
     pub fn index_vertices(&mut self) {
         for graph in [&mut self.car, &mut self.bicycle, &mut self.foot] {
             graph.index_vertices();
@@ -197,6 +208,7 @@ fn allows_car(highway: &str, access: [Option<&str>; 4]) -> bool {
 
 #[derive(Default)]
 pub struct Graph {
+    metadata_types: Option<std::collections::BTreeSet<Arc<str>>>,
     edges: HashMap<Point, Vec<Edge>>,
     sources: Vec<Point>,
     destinations: Vec<(Point, Option<Arc<str>>)>,
@@ -303,6 +315,7 @@ impl Graph {
             .values()
             .flatten()
             .filter_map(|edge| edge.label.highway.as_deref())
+            .chain(self.metadata_types.iter().flatten().map(AsRef::as_ref))
     }
 
     pub fn route(
@@ -440,6 +453,15 @@ impl Graph {
         None
     }
     fn add(&mut self, points: &[Point], oneway: &str, roundabout: bool, label: &RoadLabel) {
+        if let Some(types) = &mut self.metadata_types {
+            if let Some(highway) = &label.highway
+                && points.windows(2).any(|pair| pair[0] != pair[1])
+                && !types.contains(highway)
+            {
+                types.insert(highway.clone());
+            }
+            return;
+        }
         for pair in points.windows(2) {
             let (a, b) = (pair[0], pair[1]);
             if a == b {

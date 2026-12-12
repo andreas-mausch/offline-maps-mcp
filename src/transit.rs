@@ -280,7 +280,7 @@ pub fn read_section(
     start: u64,
     size: u64,
     coverage: &mut Coverage,
-    lines: &mut Vec<Line>,
+    mut emit: impl FnMut(Line),
 ) -> Result<()> {
     use crate::poi::{Field, bytes, next};
     use std::io::SeekFrom;
@@ -372,7 +372,7 @@ pub fn read_section(
             coverage.with_stops += usize::from(has_stops);
             coverage.with_schedule += usize::from(has_schedule);
             if !reference.is_empty() && stops.len() >= 2 {
-                lines.push(Line {
+                emit(Line {
                     reference: reference.to_owned(),
                     mode: mode.map(str::to_owned),
                     stops,
@@ -438,7 +438,7 @@ mod tests {
             0,
             section.len() as u64,
             &mut coverage,
-            &mut Vec::new(),
+            |_| {},
         )
         .unwrap();
         assert_eq!(
