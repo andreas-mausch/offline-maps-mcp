@@ -15,7 +15,9 @@ mod field {
     pub const RULE_VALUE: u64 = 5;
     pub const RULE_ID: u64 = 7;
     pub const BOX_LEFT: u64 = 1;
+    pub const BOX_RIGHT: u64 = 2;
     pub const BOX_TOP: u64 = 3;
+    pub const BOX_BOTTOM: u64 = 4;
     pub const BOX_DATA_OFFSET: u64 = 5;
     pub const BOX_CHILD: u64 = 7;
     pub const BLOCK_ROAD: u64 = 6;
@@ -86,11 +88,15 @@ pub fn inspect(
                     input,
                     pos..pos + size,
                     end,
-                    (0, 0),
+                    Bounds::default(),
                     0,
                     &mut |input, block| {
-                        roads +=
-                            decode_block(&block.read(input, end)?, block.origin, &rules, graph)?;
+                        roads += decode_block(
+                            &block.read(input, end)?,
+                            (block.bounds.left, block.bounds.top),
+                            &rules,
+                            graph,
+                        )?;
                         Ok(())
                     },
                 )?;
@@ -642,9 +648,17 @@ fn directions(
     steps
 }
 
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+struct Bounds {
+    left: i64,
+    right: i64,
+    top: i64,
+    bottom: i64,
+}
+
 struct DataBlockRef {
     offset: u64,
-    origin: (i64, i64),
+    bounds: Bounds,
 }
 
 impl DataBlockRef {
@@ -661,17 +675,19 @@ fn tree<R: Read + Seek>(
     input: &mut R,
     node: std::ops::Range<u64>,
     end: u64,
-    origin: (i64, i64),
+    parent: Bounds,
     depth: usize,
     visit: &mut impl FnMut(&mut R, DataBlockRef) -> Result<()>,
 ) -> Result<()> {
     ensure!(depth < 64, "routing tree is too deep");
-    let (mut x, mut y) = origin;
+    let mut bounds = parent;
     let mut shift = None;
     while let Some((field, value)) = next(input, node.end, Some(field::BOX_DATA_OFFSET))? {
         match (field, value) {
-            (field::BOX_LEFT, Field::Number(n)) => x = origin.0 + signed(n)?,
-            (field::BOX_TOP, Field::Number(n)) => y = origin.1 + signed(n)?,
+            (field::BOX_LEFT, Field::Number(n)) => bounds.left = parent.left + signed(n)?,
+            (field::BOX_RIGHT, Field::Number(n)) => bounds.right = parent.right + signed(n)?,
+            (field::BOX_TOP, Field::Number(n)) => bounds.top = parent.top + signed(n)?,
+            (field::BOX_BOTTOM, Field::Number(n)) => bounds.bottom = parent.bottom + signed(n)?,
             (field::BOX_DATA_OFFSET, Field::Number(n)) => shift = Some(n),
             (_, Field::Block(pos, size)) => {
                 input.seek(SeekFrom::Start(pos + size))?;
@@ -685,7 +701,7 @@ fn tree<R: Read + Seek>(
             input,
             DataBlockRef {
                 offset: node.start + shift,
-                origin: (x, y),
+                bounds,
             },
         )?;
     }
@@ -693,7 +709,7 @@ fn tree<R: Read + Seek>(
     while let Some((field, value)) = next(input, node.end, Some(field::BOX_DATA_OFFSET))? {
         if let Field::Block(pos, size) = value {
             if field == field::BOX_CHILD {
-                tree(input, pos..pos + size, end, (x, y), depth + 1, visit)?;
+                tree(input, pos..pos + size, end, bounds, depth + 1, visit)?;
             }
             input.seek(SeekFrom::Start(pos + size))?;
         }
@@ -829,14 +845,31 @@ mod tests {
 
     #[test]
     fn enumerates_block_references_without_decoding_payloads() {
-        let mut input = std::io::Cursor::new([46, 0, 0, 0, 5, 255]);
+        let mut input = std::io::Cursor::new([8, 2, 16, 4, 24, 1, 32, 3, 46, 0, 0, 0, 13, 255]);
         let mut offsets = Vec::new();
-        tree(&mut input, 0..5, 6, (16, 32), 0, &mut |_, block| {
-            offsets.push((block.offset, block.origin));
+        let parent = Bounds {
+            left: 16,
+            right: 24,
+            top: 32,
+            bottom: 40,
+        };
+        tree(&mut input, 0..13, 14, parent, 0, &mut |_, block| {
+            offsets.push((block.offset, block.bounds));
             Ok(())
         })
         .unwrap();
-        assert_eq!(offsets, [(5, (16, 32))]);
+        assert_eq!(
+            offsets,
+            [(
+                13,
+                Bounds {
+                    left: 17,
+                    right: 26,
+                    top: 31,
+                    bottom: 38
+                }
+            )]
+        );
     }
 
     #[test]
