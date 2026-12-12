@@ -159,7 +159,7 @@ struct MapServer {
     poi_cache: poi::TileCache,
     maps: Vec<MapFile>,
     reverse_index: Deferred<Vec<Vec<address::StreetIndexRef>>>,
-    routes: Deferred<Routes>,
+    routes: std::sync::Mutex<Option<(routing::Profile, Routes)>>,
     transit: Deferred<TransitData>,
 }
 
@@ -241,7 +241,19 @@ impl MapServer {
                 None,
             ));
         }
-        let routes = deferred(&self.routes, || load_routes(&self.maps, true))?;
+        let profile = if q.profile == routing::Profile::Transit {
+            routing::Profile::Foot
+        } else {
+            q.profile
+        };
+        let mut cached = self.routes.lock().unwrap();
+        if cached.as_ref().is_none_or(|(loaded, _)| *loaded != profile) {
+            *cached = None;
+            let routes = load_routes(&self.maps, Some(profile))
+                .map_err(|e| rmcp::ErrorData::internal_error(format!("{e:#}"), None))?;
+            *cached = Some((profile, routes));
+        }
+        let routes = &cached.as_ref().unwrap().1;
         let transit = if matches!(q.profile, routing::Profile::Transit) {
             Some(deferred(&self.transit, || load_transit(&self.maps, true))?)
         } else {
@@ -557,13 +569,8 @@ impl MapServer {
     ) -> Result<Json<Maps>, rmcp::ErrorData> {
         let mut maps: Vec<_> = self.maps.iter().map(|map| map.info.clone()).collect();
         let route_types = if q.details {
-            let inventory;
-            let routes = if let Some(Ok(routes)) = self.routes.get() {
-                routes
-            } else {
-                inventory = OnceLock::new();
-                deferred(&inventory, || load_routes(&self.maps, false))?
-            };
+            let inventory = OnceLock::new();
+            let routes = deferred(&inventory, || load_routes(&self.maps, None))?;
             let transit_inventory = OnceLock::new();
             let transit = if let Some(Ok(transit)) = self.transit.get() {
                 transit
@@ -730,13 +737,10 @@ fn load_reverse_index(maps: &[MapFile]) -> anyhow::Result<Vec<Vec<address::Stree
         .collect()
 }
 
-fn load_routes(maps: &[MapFile], build_graphs: bool) -> anyhow::Result<Routes> {
+fn load_routes(maps: &[MapFile], profile: Option<routing::Profile>) -> anyhow::Result<Routes> {
     let mut coverage = Vec::new();
-    let mut graph = if build_graphs {
-        routing::Graphs::default()
-    } else {
-        routing::Graphs::metadata_only()
-    };
+    let mut graph =
+        profile.map_or_else(routing::Graphs::metadata_only, routing::Graphs::for_profile);
     for map in maps {
         let mut counts = Coverage::default();
         for &section in map.sections.iter().filter(|s| s.0 == 9) {
@@ -853,7 +857,7 @@ async fn main() -> anyhow::Result<()> {
         poi_cache: cache::Cache::new(64 * 1024 * 1024),
         maps,
         reverse_index: OnceLock::new(),
-        routes: OnceLock::new(),
+        routes: Default::default(),
         transit: OnceLock::new(),
     }
     .serve(rmcp::transport::stdio())

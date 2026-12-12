@@ -118,7 +118,9 @@ fn count_restrictions(block: &[u8]) -> Result<usize> {
 type Point = (u32, u32);
 pub type Coordinates = (f64, f64);
 
-#[derive(Default, Clone, Copy, serde::Deserialize, serde::Serialize, schemars::JsonSchema)]
+#[derive(
+    Default, Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize, schemars::JsonSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum Profile {
     #[default]
@@ -130,12 +132,23 @@ pub enum Profile {
 
 #[derive(Default)]
 pub struct Graphs {
+    profile: Option<Profile>,
     car: Graph,
     bicycle: Graph,
     foot: Graph,
 }
 
 impl Graphs {
+    pub fn for_profile(profile: Profile) -> Self {
+        Self {
+            profile: Some(profile),
+            ..Default::default()
+        }
+    }
+
+    fn includes(&self, profile: Profile) -> bool {
+        self.profile.is_none_or(|selected| selected == profile)
+    }
     pub fn metadata_only() -> Self {
         let graph = || Graph {
             metadata_types: Some(Default::default()),
@@ -145,6 +158,7 @@ impl Graphs {
             car: graph(),
             bicycle: graph(),
             foot: graph(),
+            profile: None,
         }
     }
     pub fn index_vertices(&mut self) {
@@ -716,7 +730,7 @@ fn tree(
                         reference: reference.cloned(),
                     };
                     roads += 1;
-                    if allows_car(highway, access) {
+                    if graph.includes(Profile::Car) && allows_car(highway, access) {
                         graph.car.add(
                             &geometry,
                             oneway,
@@ -724,7 +738,9 @@ fn tree(
                             &label,
                         );
                     }
-                    if allows_active(highway, &[access[0], access[1], bicycle], true) {
+                    if graph.includes(Profile::Bicycle)
+                        && allows_active(highway, &[access[0], access[1], bicycle], true)
+                    {
                         graph.bicycle.add(
                             &geometry,
                             bike_oneway.unwrap_or(oneway),
@@ -732,7 +748,9 @@ fn tree(
                             &label,
                         );
                     }
-                    if allows_active(highway, &[access[0], foot], false) {
+                    if graph.includes(Profile::Foot)
+                        && allows_active(highway, &[access[0], foot], false)
+                    {
                         graph.foot.add(&geometry, "no", false, &label);
                     }
                 }
