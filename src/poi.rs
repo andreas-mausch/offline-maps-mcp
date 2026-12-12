@@ -166,7 +166,7 @@ pub(crate) fn next(
         1 => 8,
         2 => crate::obf::varint(input)?,
         5 => 4,
-        6 if offset && offset_field == Some(4) => {
+        6 if offset && offset_field != Some(14) => {
             let mut raw = [0; 4];
             input.read_exact(&mut raw)?;
             u64::from(u32::from_be_bytes(raw))

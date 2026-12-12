@@ -192,18 +192,6 @@ struct MapFile {
     info: MapInfo,
 }
 
-impl MapFile {
-    fn read(&self, (_, offset, size): obf::Section) -> anyhow::Result<Vec<u8>> {
-        use std::io::{Read, Seek, SeekFrom};
-        let mut file = std::fs::File::open(&self.path)?;
-        file.seek(SeekFrom::Start(offset))?;
-        let mut bytes = Vec::new();
-        file.take(size).read_to_end(&mut bytes)?;
-        ensure!(bytes.len() as u64 == size, "truncated OBF section");
-        Ok(bytes)
-    }
-}
-
 struct Routes {
     types: RouteTypes,
     coverage: Vec<Coverage>,
@@ -727,13 +715,17 @@ fn load_routes(maps: &[MapFile]) -> anyhow::Result<Routes> {
                     &mut transit,
                     &mut lines,
                 ),
-                _ => routing::inspect(&map.read(section)?, &mut graph).map(
-                    |(blocks, roads, restrictions)| {
-                        counts.routing_blocks += blocks;
-                        counts.routing_roads += roads;
-                        counts.encoded_turn_restrictions += restrictions;
-                    },
-                ),
+                _ => routing::inspect(
+                    &mut std::io::BufReader::new(std::fs::File::open(&map.path)?),
+                    section.1,
+                    section.2,
+                    &mut graph,
+                )
+                .map(|(blocks, roads, restrictions)| {
+                    counts.routing_blocks += blocks;
+                    counts.routing_roads += roads;
+                    counts.encoded_turn_restrictions += restrictions;
+                }),
             }
             .with_context(|| {
                 format!(

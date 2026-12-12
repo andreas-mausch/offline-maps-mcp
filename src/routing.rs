@@ -1,6 +1,7 @@
-use crate::poi::{Value, fields, fields_with_fixed_offset, signed};
+use crate::poi::{Field, Value, bytes, fields, next, signed};
 use anyhow::{Result, ensure};
 use std::collections::HashMap;
+use std::io::{Read, Seek, SeekFrom};
 use std::sync::Arc;
 
 type Rules<'a> = HashMap<u64, (&'a str, &'a str)>;
@@ -31,15 +32,10 @@ mod field {
 
 const COORDINATE_SHIFT: u32 = 4;
 
-fn read_rules(section: &[u8]) -> Result<Rules<'_>> {
+fn read_rules(records: &[Vec<u8>]) -> Result<Rules<'_>> {
     let mut rules = HashMap::new();
-    let mut next_id = 1;
-    for field in fields(section) {
-        let (field::INDEX_RULE, Value::Bytes(rule)) = field? else {
-            continue;
-        };
+    for (next_id, rule) in (1..).zip(records) {
         let (mut id, mut tag, mut value) = (next_id, "", "");
-        next_id += 1;
         for field in fields(rule) {
             match field? {
                 (field::RULE_TAG, Value::Bytes(s)) => tag = std::str::from_utf8(s)?,
@@ -54,22 +50,43 @@ fn read_rules(section: &[u8]) -> Result<Rules<'_>> {
 }
 
 /// Count the encoded blocks in the routing section, excluding the separate HH index.
-pub fn inspect(section: &[u8], graph: &mut Graphs) -> Result<(usize, usize, usize)> {
+pub fn inspect(
+    input: &mut (impl Read + Seek),
+    start: u64,
+    size: u64,
+    graph: &mut Graphs,
+) -> Result<(usize, usize, usize)> {
     let mut blocks = 0;
     let mut roads = 0;
     let mut restrictions = 0;
-    let rules = read_rules(section)?;
-    for field in fields(section) {
-        match field? {
-            (field::INDEX_ENCODED_BLOCK, Value::Bytes(block)) => {
-                blocks += 1;
-                restrictions += count_restrictions(block)?;
+    let end = start + size;
+    let mut records = Vec::new();
+    input.seek(SeekFrom::Start(start))?;
+    while let Some((field, value)) = next(input, end, None)? {
+        if let Field::Block(pos, size) = value {
+            if field == field::INDEX_RULE {
+                records.push(bytes(input, size)?);
             }
-            (field::INDEX_ROOT_BOX, Value::Bytes(root)) => {
-                roads += tree(section, root, (0, 0), 0, &rules, graph)?
+            input.seek(SeekFrom::Start(pos + size))?;
+        }
+    }
+    let rules = read_rules(&records)?;
+    input.seek(SeekFrom::Start(start))?;
+    while let Some((field, value)) = next(input, end, None)? {
+        let Field::Block(pos, size) = value else {
+            continue;
+        };
+        match field {
+            field::INDEX_ENCODED_BLOCK => {
+                blocks += 1;
+                restrictions += count_restrictions(&bytes(input, size)?)?;
+            }
+            field::INDEX_ROOT_BOX => {
+                roads += tree(input, pos..pos + size, end, (0, 0), 0, &rules, graph)?
             }
             _ => {}
         }
+        input.seek(SeekFrom::Start(pos + size))?;
     }
     Ok((blocks, roads, restrictions))
 }
@@ -579,8 +596,9 @@ fn directions(
 }
 
 fn tree(
-    section: &[u8],
-    node: &[u8],
+    input: &mut (impl Read + Seek),
+    node: std::ops::Range<u64>,
+    end: u64,
     origin: (i64, i64),
     depth: usize,
     rules: &Rules<'_>,
@@ -589,32 +607,27 @@ fn tree(
     ensure!(depth < 64, "routing tree is too deep");
     let (mut x, mut y) = origin;
     let mut shift = None;
-    for field in fields_with_fixed_offset(node, Some(field::BOX_DATA_OFFSET)) {
-        match field? {
-            (field::BOX_LEFT, Value::Number(n)) => x = origin.0 + signed(n)?,
-            (field::BOX_TOP, Value::Number(n)) => y = origin.1 + signed(n)?,
-            (field::BOX_DATA_OFFSET, Value::Bytes(raw)) => {
-                shift = Some(u32::from_be_bytes(raw.try_into()?) as usize)
+    while let Some((field, value)) = next(input, node.end, Some(field::BOX_DATA_OFFSET))? {
+        match (field, value) {
+            (field::BOX_LEFT, Field::Number(n)) => x = origin.0 + signed(n)?,
+            (field::BOX_TOP, Field::Number(n)) => y = origin.1 + signed(n)?,
+            (field::BOX_DATA_OFFSET, Field::Number(n)) => shift = Some(n),
+            (_, Field::Block(pos, size)) => {
+                input.seek(SeekFrom::Start(pos + size))?;
             }
             _ => {}
         }
     }
     let mut roads = 0;
     if let Some(shift) = shift.filter(|&s| s != 0) {
-        let start = node.as_ptr() as usize - section.as_ptr() as usize;
-        let mut data = section
-            .get(
-                start
-                    .checked_add(shift)
-                    .ok_or_else(|| anyhow::anyhow!("routing offset overflow"))?..,
-            )
-            .ok_or_else(|| anyhow::anyhow!("routing block outside section"))?;
-        let size = usize::try_from(crate::obf::varint(&mut data)?)?;
-        let block = data
-            .get(..size)
-            .ok_or_else(|| anyhow::anyhow!("truncated routing block"))?;
+        ensure!(shift < end - node.start, "routing block outside section");
+        input.seek(SeekFrom::Start(node.start + shift))?;
+        let size = crate::obf::varint(input)?;
+        let pos = input.stream_position()?;
+        ensure!(pos <= end && size <= end - pos, "truncated routing block");
+        let block = bytes(input, size)?;
         let mut strings = Vec::<Arc<str>>::new();
-        for field in fields(block) {
+        for field in fields(&block) {
             if let (field::BLOCK_STRING_TABLE, Value::Bytes(table)) = field? {
                 for entry in fields(table) {
                     if let (field::STRING_TABLE_ENTRY, Value::Bytes(text)) = entry? {
@@ -623,7 +636,7 @@ fn tree(
                 }
             }
         }
-        for field in fields(block) {
+        for field in fields(&block) {
             if let (field::BLOCK_ROAD, Value::Bytes(road)) = field? {
                 let mut geometry = Vec::new();
                 let mut highway = "";
@@ -704,9 +717,13 @@ fn tree(
             }
         }
     }
-    for field in fields_with_fixed_offset(node, Some(field::BOX_DATA_OFFSET)) {
-        if let (field::BOX_CHILD, Value::Bytes(child)) = field? {
-            roads += tree(section, child, (x, y), depth + 1, rules, graph)?;
+    input.seek(SeekFrom::Start(node.start))?;
+    while let Some((field, value)) = next(input, node.end, Some(field::BOX_DATA_OFFSET))? {
+        if let Field::Block(pos, size) = value {
+            if field == field::BOX_CHILD {
+                roads += tree(input, pos..pos + size, end, (x, y), depth + 1, rules, graph)?;
+            }
+            input.seek(SeekFrom::Start(pos + size))?;
         }
     }
     Ok(roads)
