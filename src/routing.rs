@@ -442,10 +442,17 @@ impl Graph {
         mut tile: impl FnMut(Point) -> Result<Arc<crate::MapBlock>>,
     ) -> Result<Option<RoadRoute>> {
         use std::{cmp::Reverse, collections::BinaryHeap};
-        let mut queue = BinaryHeap::from([Reverse((0, start))]);
+        let goal = coords(end);
+        let estimate = |p| {
+            // OBF vertices are on the 16-unit grid. Even at the Mercator
+            // latitude limit distinct vertices are over 25 mm apart, so
+            // scaling by 0.98 covers rounding down by up to half a mm per edge.
+            (meters(coords(p), goal) * 980.0) as u64
+        };
+        let mut queue = BinaryHeap::from([Reverse((estimate(start), 0, start))]);
         let mut visited = HashMap::from([(start, (0, None::<(Point, Edge)>))]);
         let mut current_tile = None;
-        while let Some(Reverse((cost, p))) = queue.pop() {
+        while let Some(Reverse((_, cost, p))) = queue.pop() {
             if visited[&p].0 != cost {
                 continue;
             }
@@ -509,7 +516,11 @@ impl Graph {
                 if candidate <= limit && visited.get(&next).is_none_or(|(old, _)| candidate < *old)
                 {
                     visited.insert(next, (candidate, Some((p, edge.clone()))));
-                    queue.push(Reverse((candidate, next)));
+                    queue.push(Reverse((
+                        candidate.saturating_add(estimate(next)),
+                        candidate,
+                        next,
+                    )));
                 }
             }
         }
