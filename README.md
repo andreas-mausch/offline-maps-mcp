@@ -36,10 +36,25 @@ requires the Rust dependencies to be available locally.
 cargo build --release --locked --offline
 ```
 
-Configure your MCP client to launch the `target/release/geo-osm-obf-mcp`
-executable via stdio. Use absolute paths for the executable and for each
-local OBF file passed as a command-line argument. Do not configure a URL:
-the server does not listen on a network socket or download maps.
+Start the MCP server directly from the repository root:
+
+```sh
+./target/release/geo-osm-obf-mcp /absolute/path/Germany_hamburg_europe_2.obf
+```
+
+Pass the optional wiki OBF as a second argument to enable article lookup.
+The process speaks MCP over standard input and output. If you launch it
+in a terminal, it waits for an MCP client handshake rather than
+displaying an interactive prompt. It does not open a network port.
+
+For normal use, configure your MCP client to launch the process for you.
+For example, from the OpenCode project where you want to use it:
+
+```sh
+opencode mcp add geo-osm -- /absolute/path/to/geo-osm-obf-mcp/target/release/geo-osm-obf-mcp \
+  /absolute/path/Germany_hamburg_europe_2.obf
+opencode mcp list
+```
 
 Call `list_maps` to check which files loaded. The creation time comes from
 the OBF header, not the filesystem, and does not guarantee data freshness.
