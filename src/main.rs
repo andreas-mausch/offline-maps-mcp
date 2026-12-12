@@ -160,6 +160,7 @@ struct MapServer {
     maps: Vec<MapFile>,
     reverse_index: Deferred<Vec<Vec<address::StreetIndexRef>>>,
     routes: Deferred<Routes>,
+    transit: Deferred<TransitData>,
 }
 
 enum MapBlock {
@@ -196,6 +197,11 @@ struct Routes {
     types: RouteTypes,
     coverage: Vec<Coverage>,
     graph: routing::Graphs,
+}
+
+struct TransitData {
+    modes: std::collections::BTreeSet<String>,
+    coverage: Vec<transit::Coverage>,
     lines: Vec<transit::Line>,
 }
 
@@ -236,11 +242,16 @@ impl MapServer {
             ));
         }
         let routes = deferred(&self.routes, || load_routes(&self.maps))?;
+        let transit = if matches!(q.profile, routing::Profile::Transit) {
+            Some(deferred(&self.transit, || load_transit(&self.maps))?)
+        } else {
+            None
+        };
         let types = match q.profile {
             routing::Profile::Car => &routes.types.car,
             routing::Profile::Bicycle => &routes.types.bicycle,
             routing::Profile::Foot => &routes.types.foot,
-            routing::Profile::Transit => &routes.types.transit,
+            routing::Profile::Transit => &transit.unwrap().modes,
         };
         if let Some(value) = q
             .filters
@@ -278,7 +289,7 @@ impl MapServer {
                 .get(routing::Profile::Foot)
                 .expect("foot graph");
             let itineraries = transit::itineraries(
-                &routes.lines,
+                &transit.unwrap().lines,
                 start,
                 end,
                 q.include_geometry,
@@ -547,10 +558,19 @@ impl MapServer {
         let mut maps: Vec<_> = self.maps.iter().map(|map| map.info.clone()).collect();
         let route_types = if q.details {
             let routes = deferred(&self.routes, || load_routes(&self.maps))?;
-            for (map, coverage) in maps.iter_mut().zip(&routes.coverage) {
-                map.coverage = Some(coverage.clone());
+            let transit = deferred(&self.transit, || load_transit(&self.maps))?;
+            for ((map, coverage), public_transport) in
+                maps.iter_mut().zip(&routes.coverage).zip(&transit.coverage)
+            {
+                let mut coverage = coverage.clone();
+                coverage.transit_routes = public_transport.routes;
+                coverage.transit_routes_with_stops = public_transport.with_stops;
+                coverage.transit_routes_with_schedules = public_transport.with_schedule;
+                map.coverage = Some(coverage);
             }
-            Some(routes.types.clone())
+            let mut types = routes.types.clone();
+            types.transit = transit.modes.clone();
+            Some(types)
         } else {
             None
         };
@@ -702,31 +722,20 @@ fn load_reverse_index(maps: &[MapFile]) -> anyhow::Result<Vec<Vec<address::Stree
 fn load_routes(maps: &[MapFile]) -> anyhow::Result<Routes> {
     let mut coverage = Vec::new();
     let mut graph = routing::Graphs::default();
-    let mut lines = Vec::new();
     for map in maps {
         let mut counts = Coverage::default();
-        let mut transit = transit::Coverage::default();
-        for &section in map.sections.iter().filter(|s| matches!(s.0, 4 | 9)) {
-            match section.0 {
-                4 => transit::read_section(
-                    &mut std::io::BufReader::new(std::fs::File::open(&map.path)?),
-                    section.1,
-                    section.2,
-                    &mut transit,
-                    &mut lines,
-                ),
-                _ => routing::inspect(
-                    &mut std::io::BufReader::new(std::fs::File::open(&map.path)?),
-                    section.1,
-                    section.2,
-                    &mut graph,
-                )
-                .map(|(blocks, roads, restrictions)| {
-                    counts.routing_blocks += blocks;
-                    counts.routing_roads += roads;
-                    counts.encoded_turn_restrictions += restrictions;
-                }),
-            }
+        for &section in map.sections.iter().filter(|s| s.0 == 9) {
+            routing::inspect(
+                &mut std::io::BufReader::new(std::fs::File::open(&map.path)?),
+                section.1,
+                section.2,
+                &mut graph,
+            )
+            .map(|(blocks, roads, restrictions)| {
+                counts.routing_blocks += blocks;
+                counts.routing_roads += roads;
+                counts.encoded_turn_restrictions += restrictions;
+            })
             .with_context(|| {
                 format!(
                     "cannot decode section {} in {}",
@@ -735,9 +744,6 @@ fn load_routes(maps: &[MapFile]) -> anyhow::Result<Routes> {
                 )
             })?;
         }
-        counts.transit_routes = transit.routes;
-        counts.transit_routes_with_stops = transit.with_stops;
-        counts.transit_routes_with_schedules = transit.with_schedule;
         coverage.push(counts);
     }
     graph.index_vertices();
@@ -755,16 +761,40 @@ fn load_routes(maps: &[MapFile]) -> anyhow::Result<Routes> {
         car: road_types(routing::Profile::Car),
         bicycle: road_types(routing::Profile::Bicycle),
         foot: road_types(routing::Profile::Foot),
-        transit: lines
-            .iter()
-            .filter_map(transit::Line::mode)
-            .map(str::to_owned)
-            .collect(),
+        transit: Default::default(),
     };
     Ok(Routes {
         types,
         coverage,
         graph,
+    })
+}
+
+fn load_transit(maps: &[MapFile]) -> anyhow::Result<TransitData> {
+    let mut lines = Vec::new();
+    let mut coverage = Vec::new();
+    for map in maps {
+        let mut counts = transit::Coverage::default();
+        for &(_, offset, size) in map.sections.iter().filter(|s| s.0 == 4) {
+            transit::read_section(
+                &mut std::io::BufReader::new(std::fs::File::open(&map.path)?),
+                offset,
+                size,
+                &mut counts,
+                &mut lines,
+            )
+            .with_context(|| format!("cannot decode transit in {}", map.path.display()))?;
+        }
+        coverage.push(counts);
+    }
+    let modes = lines
+        .iter()
+        .filter_map(transit::Line::mode)
+        .map(str::to_owned)
+        .collect();
+    Ok(TransitData {
+        modes,
+        coverage,
         lines,
     })
 }
@@ -804,6 +834,7 @@ async fn main() -> anyhow::Result<()> {
         maps,
         reverse_index: OnceLock::new(),
         routes: OnceLock::new(),
+        transit: OnceLock::new(),
     }
     .serve(rmcp::transport::stdio())
     .await?
