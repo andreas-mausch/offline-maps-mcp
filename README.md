@@ -40,5 +40,6 @@ from the Michel towards a nearby road west of Hamburg City Hall:
 {"start_lat":53.5484,"start_lon":9.9788,"end_lat":53.5500,"end_lon":9.9900}
 ```
 
-This is not navigation: it uses a basic car profile with static access
-tags. It does not check conditional access or turn restrictions.
+The optional `profile` is `car` (default), `bicycle`, or `foot`.
+These are basic static access profiles, not navigation. Conditional
+access and turn restrictions are not checked.

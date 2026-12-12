@@ -13,6 +13,19 @@ fn hamburg_route() {
         r#"{"start_lat":53.5484,"start_lon":9.9788,"end_lat":53.5500,"end_lon":9.9900}"#,
     );
     assert!(response.contains("Experimental graph path:"), "{response}");
+    for profile in ["bicycle", "foot"] {
+        let response = call(
+            path.as_ref(),
+            "experimental_route",
+            &format!(
+                r#"{{"start_lat":53.5484,"start_lon":9.9788,"end_lat":53.5500,"end_lon":9.9900,"profile":"{profile}"}}"#
+            ),
+        );
+        assert!(
+            response.contains("Experimental graph path:"),
+            "{profile}: {response}"
+        );
+    }
 }
 
 fn call(path: &std::path::Path, tool: &str, arguments: &str) -> String {

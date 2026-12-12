@@ -10,13 +10,13 @@ struct MapServer {
     inventory: String,
     pois: Vec<poi::Poi>,
     addresses: Vec<address::Address>,
-    graph: routing::Graph,
+    graph: routing::Graphs,
 }
 
 #[tool_router]
 impl MapServer {
     #[tool(
-        description = "Experimental shortest car path with static access filtering, not suitable for navigation; turn restrictions are not checked"
+        description = "Experimental shortest path for car, bicycle, or foot; turn restrictions are not checked"
     )]
     fn experimental_route(
         &self,
@@ -34,6 +34,7 @@ impl MapServer {
         }
         let Some((meters, points)) = self
             .graph
+            .get(q.profile)
             .route((q.start_lat, q.start_lon), (q.end_lat, q.end_lon))
         else {
             return Ok("No connected route between vertices within 100 m of the endpoints".into());
@@ -204,6 +205,8 @@ struct PoiQuery {
 
 #[derive(serde::Deserialize, schemars::JsonSchema)]
 struct RouteQuery {
+    #[serde(default)]
+    profile: routing::Profile,
     start_lat: f64,
     start_lon: f64,
     end_lat: f64,
@@ -283,7 +286,7 @@ async fn main() -> anyhow::Result<()> {
     let mut inventory = Vec::new();
     let mut pois = Vec::new();
     let mut addresses = Vec::new();
-    let mut graph = routing::Graph::default();
+    let mut graph = routing::Graphs::default();
     for path in std::env::args_os().skip(1).map(std::path::PathBuf::from) {
         let (version, sections) =
             (|| obf::inspect(std::io::BufReader::new(std::fs::File::open(&path)?)))()

@@ -27,7 +27,7 @@ fn read_rules(section: &[u8]) -> Result<Rules<'_>> {
 }
 
 /// Count the encoded blocks in the routing section, excluding the separate HH index.
-pub fn inspect(section: &[u8], graph: &mut Graph) -> Result<(usize, usize)> {
+pub fn inspect(section: &[u8], graph: &mut Graphs) -> Result<(usize, usize)> {
     let mut blocks = 0;
     let mut roads = 0;
     let rules = read_rules(section)?;
@@ -43,6 +43,52 @@ pub fn inspect(section: &[u8], graph: &mut Graph) -> Result<(usize, usize)> {
 
 type Point = (u32, u32);
 type Coordinates = (f64, f64);
+
+#[derive(Default, Clone, Copy, serde::Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Profile {
+    #[default]
+    Car,
+    Bicycle,
+    Foot,
+}
+
+#[derive(Default)]
+pub struct Graphs {
+    car: Graph,
+    bicycle: Graph,
+    foot: Graph,
+}
+
+impl Graphs {
+    pub fn get(&self, profile: Profile) -> &Graph {
+        match profile {
+            Profile::Car => &self.car,
+            Profile::Bicycle => &self.bicycle,
+            Profile::Foot => &self.foot,
+        }
+    }
+}
+
+fn allows_active(highway: &str, tags: &[Option<&str>], bicycle: bool) -> bool {
+    let default = matches!(
+        highway,
+        "residential"
+            | "living_street"
+            | "service"
+            | "unclassified"
+            | "tertiary"
+            | "secondary"
+            | "primary"
+            | "track"
+            | "path"
+            | "cycleway"
+            | "pedestrian"
+    ) || !bicycle && matches!(highway, "footway" | "steps");
+    tags.iter().rev().flatten().next().map_or(default, |v| {
+        matches!(*v, "yes" | "designated" | "permissive")
+    })
+}
 
 fn allows_car(highway: &str, access: [Option<&str>; 4]) -> bool {
     let default = matches!(
@@ -149,7 +195,7 @@ fn tree(
     origin: (i64, i64),
     depth: usize,
     rules: &Rules<'_>,
-    graph: &mut Graph,
+    graph: &mut Graphs,
 ) -> Result<usize> {
     ensure!(depth < 64, "routing tree is too deep");
     let (mut x, mut y) = origin;
@@ -181,6 +227,7 @@ fn tree(
                 let mut geometry = Vec::new();
                 let mut highway = "";
                 let mut access = [None; 4];
+                let (mut bicycle, mut foot, mut bike_oneway) = (None, None, None);
                 let mut oneway = "";
                 let mut roundabout = false;
                 for field in fields(road) {
@@ -197,6 +244,9 @@ fn tree(
                                     Some(("vehicle", value)) => access[1] = Some(value),
                                     Some(("motor_vehicle", value)) => access[2] = Some(value),
                                     Some(("motorcar", value)) => access[3] = Some(value),
+                                    Some(("bicycle", value)) => bicycle = Some(value),
+                                    Some(("foot", value)) => foot = Some(value),
+                                    Some(("oneway:bicycle", value)) => bike_oneway = Some(value),
                                     Some(("oneway", value)) => oneway = value,
                                     Some(("junction", "roundabout")) => roundabout = true,
                                     _ => {}
@@ -209,11 +259,19 @@ fn tree(
                 if !highway.is_empty() && !geometry.is_empty() {
                     roads += 1;
                     if allows_car(highway, access) {
-                        graph.add(
+                        graph.car.add(
                             &geometry,
                             oneway,
                             roundabout || matches!(highway, "motorway" | "motorway_link"),
                         );
+                    }
+                    if allows_active(highway, &[access[0], access[1], bicycle], true) {
+                        graph
+                            .bicycle
+                            .add(&geometry, bike_oneway.unwrap_or(oneway), roundabout);
+                    }
+                    if allows_active(highway, &[access[0], foot], false) {
+                        graph.foot.add(&geometry, "no", false);
                     }
                 }
             }
@@ -247,6 +305,18 @@ fn decode_points(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn distinguishes_footways_and_specific_access_overrides() {
+        assert!(allows_active("steps", &[None], false));
+        assert!(!allows_active("steps", &[None], true));
+        assert!(allows_active("cycleway", &[Some("no"), Some("yes")], true));
+        assert!(!allows_active(
+            "residential",
+            &[Some("yes"), Some("private")],
+            false
+        ));
+    }
 
     #[test]
     fn uses_the_most_specific_static_access_tag() {
