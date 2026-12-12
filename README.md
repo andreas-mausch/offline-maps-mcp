@@ -69,7 +69,7 @@ the OBF header, not the filesystem, and does not guarantee data freshness.
 | `search_pois`       | `query` (name or exact subtype)                 | None               |
 | `nearby_pois`       | `lat`, `lon`, `radius_m`, `subtype`              | None               |
 | `search_wiki`       | `query` (place name), `language` (e.g. `de`)    | None               |
-| `route`             | `start_lat`, `start_lon`, `end_lat`, `end_lon`  | `profile`          |
+| `route`             | `start_lat`, `start_lon`, `end_lat`, `end_lon`  | `profile`, `include_geometry` |
 
 - Coordinates are numbers in decimal degrees: latitude from −90 to 90,
   longitude from −180 to 180 (inclusive).
@@ -109,9 +109,21 @@ from the Michel towards a nearby road west of Hamburg City Hall:
 ```
 
 The optional `profile` is `car` (default), `bicycle`, or `foot`.
-The response includes numbered directions followed by the route geometry.
-Directions use street names (or road references) from the OBF and show
-the distance along the route since the previous instruction. Turn cues
+The tool advertises an `outputSchema` and returns `structuredContent`,
+with the same JSON in a text block for older clients. Every result has
+`profile` and `status`: `road`, `transit`, or `no_route`.
+
+Road results include `distance_m` and `maneuvers`. Each maneuver has an
+`action`, `distance_from_previous_step_m`, `street_name`, and `road_ref`.
+Missing names and references are `null`. For example:
+
+```json
+{"action":"turn_left","distance_from_previous_step_m":607,"street_name":"Rödingsmarkt","road_ref":null}
+```
+
+Set `include_geometry: true` to include the road geometry as
+`[latitude, longitude]` pairs. It defaults to `false` and does not affect
+transit results. Turn cues
 are estimated from the path angle where the street label changes. They
 can miss turns on same-named or unnamed roads and do not count roundabout
 exits. Conditional access and turn restrictions are not checked. Do not
@@ -123,6 +135,10 @@ searches for itineraries with more changes. Transfers are between
 same-named stops at most 150 metres apart in a straight
 line. It does not verify walking paths between platforms. It looks for stops
 within 800 metres of each endpoint and does not check service times.
+Transit results include `legs` with `line`, `direction`, `board`,
+`alight`, `stop_count`, and `transfer_gap_m` (straight-line distance from
+the previous leg, or `null` for the first leg). `schedule_checked` and
+`walking_paths_checked` are both `false`.
 
 ## Tests
 

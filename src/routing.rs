@@ -99,9 +99,9 @@ fn count_restrictions(block: &[u8]) -> Result<usize> {
 }
 
 type Point = (u32, u32);
-type Coordinates = (f64, f64);
+pub type Coordinates = (f64, f64);
 
-#[derive(Default, Clone, Copy, serde::Deserialize, schemars::JsonSchema)]
+#[derive(Default, Clone, Copy, serde::Deserialize, serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Profile {
     #[default]
@@ -180,13 +180,49 @@ pub struct Graph {
 
 struct Edge {
     to: Point,
+    label: RoadLabel,
+}
+
+#[derive(Clone, Default, PartialEq)]
+struct RoadLabel {
     name: Option<Arc<str>>,
+    reference: Option<Arc<str>>,
+}
+
+#[derive(Debug, PartialEq, serde::Serialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Action {
+    Start,
+    Continue,
+    TurnLeft,
+    TurnRight,
+    UTurn,
+    Arrive,
+}
+
+#[derive(serde::Serialize, schemars::JsonSchema)]
+pub struct Maneuver {
+    pub action: Action,
+    pub distance_from_previous_step_m: f64,
+    pub street_name: Option<String>,
+    pub road_ref: Option<String>,
+}
+
+impl Maneuver {
+    fn new(action: Action, distance_from_previous_step_m: f64, label: &RoadLabel) -> Self {
+        Self {
+            action,
+            distance_from_previous_step_m,
+            street_name: label.name.as_deref().map(str::to_owned),
+            road_ref: label.reference.as_deref().map(str::to_owned),
+        }
+    }
 }
 
 pub struct RoadRoute {
     pub meters: f64,
     pub points: Vec<Coordinates>,
-    pub directions: Vec<String>,
+    pub directions: Vec<Maneuver>,
 }
 
 impl Graph {
@@ -204,7 +240,7 @@ impl Graph {
         let points: Vec<_> = std::iter::once(coords(start))
             .chain(path.iter().map(|edge| coords(edge.to)))
             .collect();
-        let names: Vec<_> = path.iter().map(|edge| edge.name.as_deref()).collect();
+        let names: Vec<_> = path.iter().map(|edge| &edge.label).collect();
         let directions = directions(&points, &names);
         Some(RoadRoute {
             meters: cost as f64 / 1000.0,
@@ -242,7 +278,7 @@ impl Graph {
         }
         None
     }
-    fn add(&mut self, points: &[Point], oneway: &str, roundabout: bool, name: Option<&Arc<str>>) {
+    fn add(&mut self, points: &[Point], oneway: &str, roundabout: bool, label: &RoadLabel) {
         for pair in points.windows(2) {
             let (a, b) = (pair[0], pair[1]);
             if a == b {
@@ -251,13 +287,13 @@ impl Graph {
             if oneway != "-1" {
                 self.edges.entry(a).or_default().push(Edge {
                     to: b,
-                    name: name.cloned(),
+                    label: label.clone(),
                 });
             }
             if !matches!(oneway, "yes" | "1" | "true") && !(oneway.is_empty() && roundabout) {
                 self.edges.entry(b).or_default().push(Edge {
                     to: a,
-                    name: name.cloned(),
+                    label: label.clone(),
                 });
             }
         }
@@ -277,7 +313,7 @@ fn meters(a: (f64, f64), b: (f64, f64)) -> f64 {
     crate::distance(a.0, a.1, b.0, b.1)
 }
 
-fn directions(points: &[Coordinates], names: &[Option<&str>]) -> Vec<String> {
+fn directions(points: &[Coordinates], names: &[&RoadLabel]) -> Vec<Maneuver> {
     const STRAIGHT_THRESHOLD_DEG: f64 = 30.0;
     const U_TURN_THRESHOLD_DEG: f64 = 150.0;
     fn bearing((lat, lon): Coordinates, (next_lat, next_lon): Coordinates) -> f64 {
@@ -287,19 +323,11 @@ fn directions(points: &[Coordinates], names: &[Option<&str>]) -> Vec<String> {
             .atan2(lat.cos() * next_lat.sin() - lat.sin() * next_lat.cos() * delta.cos())
             .to_degrees()
     }
-    fn distance_label(m: f64) -> String {
-        const METRES_PER_KILOMETRE: f64 = 1000.0;
-        if m >= METRES_PER_KILOMETRE {
-            format!("{:.1} km", m / METRES_PER_KILOMETRE)
-        } else {
-            format!("{m:.0} m")
-        }
-    }
+    let empty = RoadLabel::default();
     let Some(first) = names.first() else {
-        return vec!["Start and destination snap to the same point.".into()];
+        return vec![Maneuver::new(Action::Arrive, 0.0, &empty)];
     };
-    let label = |name: Option<&str>| name.map_or_else(|| "an unnamed way".into(), str::to_owned);
-    let mut steps = vec![format!("Start on {}.", label(*first))];
+    let mut steps = vec![Maneuver::new(Action::Start, 0.0, first)];
     let mut leg = 0.0;
     for (i, pair) in points.windows(2).enumerate() {
         if i > 0 && names[i] != names[i - 1] {
@@ -307,27 +335,20 @@ fn directions(points: &[Coordinates], names: &[Option<&str>]) -> Vec<String> {
             let outgoing = bearing(pair[0], pair[1]);
             let angle = (outgoing - incoming + 180.0).rem_euclid(360.0) - 180.0;
             let action = if angle.abs() >= U_TURN_THRESHOLD_DEG {
-                "make a U-turn onto"
+                Action::UTurn
             } else if angle < -STRAIGHT_THRESHOLD_DEG {
-                "turn left onto"
+                Action::TurnLeft
             } else if angle > STRAIGHT_THRESHOLD_DEG {
-                "turn right onto"
+                Action::TurnRight
             } else {
-                "continue onto"
+                Action::Continue
             };
-            steps.push(format!(
-                "After {}, {action} {}.",
-                distance_label(leg),
-                label(names[i])
-            ));
+            steps.push(Maneuver::new(action, leg, names[i]));
             leg = 0.0;
         }
         leg += meters(pair[0], pair[1]);
     }
-    steps.push(format!(
-        "After {}, reach the mapped endpoint.",
-        distance_label(leg)
-    ));
+    steps.push(Maneuver::new(Action::Arrive, leg, &empty));
     steps
 }
 
@@ -428,14 +449,17 @@ fn tree(
                     }
                 }
                 if !highway.is_empty() && !geometry.is_empty() {
-                    let name = name.or(reference);
+                    let label = RoadLabel {
+                        name: name.cloned(),
+                        reference: reference.cloned(),
+                    };
                     roads += 1;
                     if allows_car(highway, access) {
                         graph.car.add(
                             &geometry,
                             oneway,
                             roundabout || matches!(highway, "motorway" | "motorway_link"),
-                            name,
+                            &label,
                         );
                     }
                     if allows_active(highway, &[access[0], access[1], bicycle], true) {
@@ -443,11 +467,11 @@ fn tree(
                             &geometry,
                             bike_oneway.unwrap_or(oneway),
                             roundabout,
-                            name,
+                            &label,
                         );
                     }
                     if allows_active(highway, &[access[0], foot], false) {
-                        graph.foot.add(&geometry, "no", false, name);
+                        graph.foot.add(&geometry, "no", false, &label);
                     }
                 }
             }
@@ -495,24 +519,22 @@ mod tests {
             (0.0324, 0.001),
             (0.0334, 0.001),
         ];
-        let steps = directions(
-            &points,
-            &[
-                Some("First Street"),
-                Some("First Street"),
-                Some("Second Street"),
-                None,
-            ],
-        );
-        assert_eq!(
-            steps,
-            [
-                "Start on First Street.",
-                "After 3.6 km, turn right onto Second Street.",
-                "After 111 m, turn left onto an unnamed way.",
-                "After 111 m, reach the mapped endpoint.",
-            ]
-        );
+        let first = RoadLabel {
+            name: Some(Arc::from("First Street")),
+            reference: None,
+        };
+        let second = RoadLabel {
+            name: None,
+            reference: Some(Arc::from("HF039")),
+        };
+        let steps = directions(&points, &[&first, &first, &second, &RoadLabel::default()]);
+        assert_eq!(steps.len(), 4);
+        assert_eq!(steps[1].action, Action::TurnRight);
+        assert!((steps[1].distance_from_previous_step_m - 3600.0).abs() < 5.0);
+        assert_eq!(steps[1].road_ref.as_deref(), Some("HF039"));
+        assert_eq!(steps[1].street_name, None);
+        assert_eq!(steps[2].action, Action::TurnLeft);
+        assert_eq!(steps[3].action, Action::Arrive);
     }
 
     #[test]
@@ -556,7 +578,7 @@ mod tests {
             ("", false, true, true),
         ] {
             let mut graph = Graph::default();
-            graph.add(&[a, a, b], tag, roundabout, None);
+            graph.add(&[a, a, b], tag, roundabout, &RoadLabel::default());
             assert_eq!(
                 graph
                     .edges

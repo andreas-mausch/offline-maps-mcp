@@ -16,7 +16,30 @@ pub struct Line {
     stops: Vec<Stop>,
 }
 
-pub fn multiple_transfers(lines: &[Line], start: (f64, f64), end: (f64, f64)) -> Option<String> {
+#[derive(serde::Serialize, schemars::JsonSchema)]
+pub struct Leg {
+    pub line: String,
+    pub direction: String,
+    pub board: String,
+    pub alight: String,
+    pub stop_count: usize,
+    pub transfer_gap_m: Option<f64>,
+}
+
+fn leg(line: &Line, board: usize, exit: usize, previous: Option<&Stop>) -> Leg {
+    let start = &line.stops[board];
+    Leg {
+        line: line.reference.clone(),
+        direction: line.stops.last().expect("leg has stops").name.clone(),
+        board: start.name.clone(),
+        alight: line.stops[exit].name.clone(),
+        stop_count: exit - board,
+        transfer_gap_m: previous
+            .map(|stop| crate::distance(stop.lat, stop.lon, start.lat, start.lon)),
+    }
+}
+
+pub fn multiple_transfers(lines: &[Line], start: (f64, f64), end: (f64, f64)) -> Option<Vec<Leg>> {
     use std::collections::{HashMap, HashSet, VecDeque};
     let mut by_name = HashMap::<_, Vec<_>>::new();
     let mut queue = VecDeque::new();
@@ -48,18 +71,13 @@ pub fn multiple_transfers(lines: &[Line], start: (f64, f64), end: (f64, f64)) ->
                 let mut legs = legs;
                 legs.push((l, board, exit));
                 let mut result = Vec::new();
+                let mut previous = None;
                 for (id, board, exit) in legs {
                     let line = &lines[id];
-                    result.push(format!(
-                        "Line {} towards {}: board at {}, alight at {}.",
-                        line.reference,
-                        line.stops.last()?.name,
-                        line.stops[board].name,
-                        line.stops[exit].name
-                    ));
+                    result.push(leg(line, board, exit, previous));
+                    previous = Some(&line.stops[exit]);
                 }
-                result.push("Service times and walking paths not checked.".into());
-                return Some(result.join("\n"));
+                return Some(result);
             }
             for &(next, index) in &by_name[stop.name.as_str()] {
                 let target = &lines[next].stops[index];
@@ -78,7 +96,7 @@ pub fn multiple_transfers(lines: &[Line], start: (f64, f64), end: (f64, f64)) ->
     None
 }
 
-pub fn one_transfer(lines: &[Line], start: (f64, f64), end: (f64, f64)) -> Option<String> {
+pub fn one_transfer(lines: &[Line], start: (f64, f64), end: (f64, f64)) -> Option<Vec<Leg>> {
     let mut arrivals = std::collections::HashMap::<_, Vec<_>>::new();
     let near = |stop: &Stop, target: (f64, f64)| {
         let d = crate::distance(target.0, target.1, stop.lat, stop.lon);
@@ -136,20 +154,10 @@ pub fn one_transfer(lines: &[Line], start: (f64, f64), end: (f64, f64)) -> Optio
     }
     let (_, first, board, transfer, second, change, exit) = best?;
     let (a, b) = (&lines[first], &lines[second]);
-    let from = &a.stops[transfer];
-    let to = &b.stops[change];
-    let gap = crate::distance(from.lat, from.lon, to.lat, to.lon);
-    Some(format!(
-        "Line {} towards {}: board at {}, alight at {}. Transfer to line {} towards {} at {}, alight at {}. Transfer gap: {gap:.0} m straight-line. Service times not checked.",
-        a.reference,
-        a.stops.last()?.name,
-        a.stops[board].name,
-        a.stops[transfer].name,
-        b.reference,
-        b.stops.last()?.name,
-        b.stops[change].name,
-        b.stops[exit].name
-    ))
+    Some(vec![
+        leg(a, board, transfer, None),
+        leg(b, change, exit, Some(&a.stops[transfer])),
+    ])
 }
 
 struct Stop {
@@ -223,7 +231,7 @@ pub fn read_lines(section: &[u8], lines: &mut Vec<Line>) -> Result<()> {
     Ok(())
 }
 
-pub fn direct(lines: &[Line], start: (f64, f64), end: (f64, f64)) -> Option<String> {
+pub fn direct(lines: &[Line], start: (f64, f64), end: (f64, f64)) -> Option<Vec<Leg>> {
     let mut best: Option<(f64, &Line, usize, usize)> = None;
     for line in lines {
         let mut board: Option<(f64, usize)> = None;
@@ -248,14 +256,7 @@ pub fn direct(lines: &[Line], start: (f64, f64), end: (f64, f64)) -> Option<Stri
         }
     }
     let (_, line, j, i) = best?;
-    Some(format!(
-        "Line {} towards {}: board at {}, alight at {} ({} stops). Service times not checked.",
-        line.reference,
-        line.stops.last()?.name,
-        line.stops[j].name,
-        line.stops[i].name,
-        i - j
-    ))
+    Some(vec![leg(line, j, i, None)])
 }
 
 impl Coverage {
@@ -307,7 +308,7 @@ mod tests {
         assert!(direct(&lines, start, end).is_none());
         assert!(one_transfer(&lines, start, end).is_none());
         let route = multiple_transfers(&lines, start, end).unwrap();
-        assert_eq!(route.matches("board at").count(), 3);
+        assert_eq!(route.len(), 3);
         assert!(multiple_transfers(&lines, end, start).is_none());
     }
 
@@ -329,11 +330,8 @@ mod tests {
             },
         ];
         let route = one_transfer(&lines, (53.0, 9.0), (53.0, 9.2)).unwrap();
-        assert!(route.contains("Transfer to line B"), "{route}");
-        assert!(
-            route.contains("Transfer gap: 67 m straight-line"),
-            "{route}"
-        );
+        assert_eq!(route[1].line, "B");
+        assert_eq!(route[1].transfer_gap_m.unwrap().round(), 67.0);
         assert!(one_transfer(&lines, (53.0, 9.2), (53.0, 9.0)).is_none());
         lines[1].stops[0].lon = 9.103;
         assert!(one_transfer(&lines, (53.0, 9.0), (53.0, 9.2)).is_none());

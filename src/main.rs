@@ -5,7 +5,32 @@ mod routing;
 mod transit;
 
 use anyhow::{Context, ensure};
+use rmcp::handler::server::wrapper::Json;
 use rmcp::{ServerHandler, ServiceExt, model::ServerConfig, tool, tool_handler, tool_router};
+
+#[derive(serde::Serialize, schemars::JsonSchema)]
+struct RouteOutput {
+    profile: routing::Profile,
+    #[serde(flatten)]
+    result: RouteResult,
+}
+
+#[derive(serde::Serialize, schemars::JsonSchema)]
+#[serde(tag = "status", rename_all = "snake_case")]
+enum RouteResult {
+    Road {
+        distance_m: f64,
+        maneuvers: Vec<routing::Maneuver>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        geometry: Option<Vec<routing::Coordinates>>,
+    },
+    Transit {
+        legs: Vec<transit::Leg>,
+        schedule_checked: bool,
+        walking_paths_checked: bool,
+    },
+    NoRoute,
+}
 
 struct MapServer {
     inventory: String,
@@ -27,7 +52,7 @@ impl MapServer {
         rmcp::handler::server::wrapper::Parameters(q): rmcp::handler::server::wrapper::Parameters<
             RouteQuery,
         >,
-    ) -> Result<String, rmcp::ErrorData> {
+    ) -> Result<Json<RouteOutput>, rmcp::ErrorData> {
         for (lat, lon) in [(q.start_lat, q.start_lon), (q.end_lat, q.end_lon)] {
             if !(-90.0..=90.0).contains(&lat) || !(-180.0..=180.0).contains(&lon) {
                 return Err(rmcp::ErrorData::invalid_params(
@@ -38,32 +63,26 @@ impl MapServer {
         }
         let start = (q.start_lat, q.start_lon);
         let end = (q.end_lat, q.end_lon);
-        let Some(graph) = self.graph.get(q.profile) else {
-            return Ok(transit::direct(&self.lines, start, end)
+        let result = if let Some(graph) = self.graph.get(q.profile) {
+            graph.route(start, end).map(|route| RouteResult::Road {
+                distance_m: route.meters,
+                maneuvers: route.directions,
+                geometry: q.include_geometry.then_some(route.points),
+            })
+        } else {
+            transit::direct(&self.lines, start, end)
                 .or_else(|| transit::one_transfer(&self.lines, start, end))
                 .or_else(|| transit::multiple_transfers(&self.lines, start, end))
-                .unwrap_or_else(|| "No transit connection found".into()));
+                .map(|legs| RouteResult::Transit {
+                    legs,
+                    schedule_checked: false,
+                    walking_paths_checked: false,
+                })
         };
-        let Some(route) = graph.route(start, end) else {
-            return Ok("No connected route between vertices within 100 m of the endpoints".into());
-        };
-        let geometry = route
-            .points
-            .into_iter()
-            .map(|(lat, lon)| format!("{lat:.6}, {lon:.6}"))
-            .collect::<Vec<_>>()
-            .join("\n");
-        Ok(format!(
-            "Experimental graph path: {:.1} m\n\nDirections (approximate):\n{}\n\nGeometry:\n{geometry}",
-            route.meters,
-            route
-                .directions
-                .iter()
-                .enumerate()
-                .map(|(i, step)| format!("{}. {step}", i + 1))
-                .collect::<Vec<_>>()
-                .join("\n")
-        ))
+        Ok(Json(RouteOutput {
+            profile: q.profile,
+            result: result.unwrap_or(RouteResult::NoRoute),
+        }))
     }
     #[tool(description = "Read offline Wikipedia article HTML by place name and language code")]
     fn search_wiki(
@@ -234,6 +253,9 @@ struct PoiQuery {
 struct RouteQuery {
     #[serde(default)]
     profile: routing::Profile,
+    /// Include road geometry as [latitude, longitude] pairs. Ignored for transit.
+    #[serde(default)]
+    include_geometry: bool,
     start_lat: f64,
     start_lon: f64,
     end_lat: f64,

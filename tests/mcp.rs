@@ -7,76 +7,94 @@ use std::{
 #[ignore = "requires the local Hamburg standard map"]
 fn hamburg_transit_with_multiple_transfers() {
     let path = std::env::var_os("HAMBURG_OBF").expect("set HAMBURG_OBF");
-    let response = call(
+    let response = route(
         path.as_ref(),
-        "route",
         r#"{"profile":"transit","start_lat":53.5484,"start_lon":9.9788,"end_lat":53.49,"end_lon":10.04}"#,
     );
-    assert!(response.matches("board at").count() >= 3, "{response}");
-    assert!(response.contains("Goetjensorter Deich"), "{response}");
+    assert!(response["legs"].as_array().unwrap().len() >= 3);
+    assert!(response.to_string().contains("Goetjensorter Deich"));
 }
 
 #[test]
 #[ignore = "requires the local Hamburg standard map"]
 fn hamburg_transit_with_one_transfer() {
     let path = std::env::var_os("HAMBURG_OBF").expect("set HAMBURG_OBF");
-    let response = call(
+    let response = route(
         path.as_ref(),
-        "route",
         r#"{"profile":"transit","start_lat":53.5484,"start_lon":9.9788,"end_lat":53.49,"end_lon":9.9}"#,
     );
-    assert!(response.contains("board at Michaeliskirche"), "{response}");
-    assert_eq!(
-        response.matches("Transfer to line").count(),
-        1,
-        "{response}"
-    );
-    assert!(
-        response.contains("alight at Georg-Heyken-Straße"),
-        "{response}"
-    );
+    let legs = response["legs"].as_array().unwrap();
+    assert_eq!(legs.len(), 2);
+    assert_eq!(legs[0]["board"], "Michaeliskirche");
+    assert_eq!(legs[1]["alight"], "Georg-Heyken-Straße");
+    assert!(legs[1]["transfer_gap_m"].is_number());
 }
 
 #[test]
 #[ignore = "requires the local Hamburg standard map"]
 fn hamburg_direct_transit() {
     let path = std::env::var_os("HAMBURG_OBF").expect("set HAMBURG_OBF");
-    let response = call(
+    let response = route(
         path.as_ref(),
-        "route",
         r#"{"profile":"transit","start_lat":53.5484,"start_lon":9.9788,"end_lat":53.5528,"end_lon":10.0067}"#,
     );
-    assert!(
-        response.contains("board at") && response.contains("alight at"),
-        "{response}"
-    );
+    assert_eq!(response["status"], "transit");
+    assert_eq!(response["schedule_checked"], false);
+    assert_eq!(response["walking_paths_checked"], false);
+    assert_eq!(response["legs"].as_array().unwrap().len(), 1);
+    assert!(response["legs"][0]["stop_count"].is_number());
 }
 
 #[test]
 #[ignore = "requires the local Hamburg standard map"]
 fn hamburg_route() {
     let path = std::env::var_os("HAMBURG_OBF").expect("set HAMBURG_OBF to the extracted map");
-    let response = call(
+    let missing = route(
         path.as_ref(),
-        "route",
+        r#"{"start_lat":0,"start_lon":0,"end_lat":1,"end_lon":1}"#,
+    );
+    assert_eq!(
+        missing,
+        rmcp::serde_json::json!({"profile":"car","status":"no_route"})
+    );
+    let response = route(
+        path.as_ref(),
         r#"{"start_lat":53.5484,"start_lon":9.9788,"end_lat":53.5500,"end_lon":9.9900}"#,
     );
-    assert!(response.contains("Experimental graph path:"), "{response}");
-    assert!(response.contains("Directions (approximate):"), "{response}");
-    assert!(response.contains("Englische Planke"), "{response}");
+    assert_eq!(response["status"], "road");
+    assert_eq!(response["profile"], "car");
+    assert!(response.get("geometry").is_none());
+    assert!(
+        response["maneuvers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|step| step["street_name"] == "Englische Planke")
+    );
     for profile in ["bicycle", "foot"] {
-        let response = call(
+        let response = route(
             path.as_ref(),
-            "route",
             &format!(
-                r#"{{"start_lat":53.5484,"start_lon":9.9788,"end_lat":53.5500,"end_lon":9.9900,"profile":"{profile}"}}"#
+                r#"{{"start_lat":53.5484,"start_lon":9.9788,"end_lat":53.5500,"end_lon":9.9900,"profile":"{profile}","include_geometry":true}}"#
             ),
         );
-        assert!(
-            response.contains("Experimental graph path:"),
-            "{profile}: {response}"
-        );
+        assert_eq!(response["status"], "road", "{response}");
+        assert_eq!(response["profile"], profile);
+        assert_eq!(response["geometry"][0].as_array().unwrap().len(), 2);
     }
+}
+
+fn route(path: &std::path::Path, arguments: &str) -> rmcp::serde_json::Value {
+    let line = call(path, "route", arguments);
+    let response: rmcp::serde_json::Value = rmcp::serde_json::from_str(&line).unwrap();
+    let result = &response["result"];
+    assert_eq!(result["isError"], false, "{line}");
+    let structured = &result["structuredContent"];
+    assert!(structured.is_object(), "{line}");
+    let fallback: rmcp::serde_json::Value =
+        rmcp::serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(&fallback, structured);
+    structured.clone()
 }
 
 fn call(path: &std::path::Path, tool: &str, arguments: &str) -> String {
@@ -97,6 +115,19 @@ fn call(path: &std::path::Path, tool: &str, arguments: &str) -> String {
         r#"{{"jsonrpc":"2.0","method":"notifications/initialized"}}"#
     )
     .unwrap();
+    if tool == "route" {
+        writeln!(input, r#"{{"jsonrpc":"2.0","id":3,"method":"tools/list"}}"#).unwrap();
+        line.clear();
+        output.read_line(&mut line).unwrap();
+        let response: rmcp::serde_json::Value = rmcp::serde_json::from_str(&line).unwrap();
+        let route = response["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool["name"] == "route")
+            .unwrap();
+        assert!(route["outputSchema"].is_object(), "{route}");
+    }
     writeln!(input, r#"{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"name":"{tool}","arguments":{arguments}}}}}"#).unwrap();
     line.clear();
     output.read_line(&mut line).unwrap();
