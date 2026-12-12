@@ -198,7 +198,6 @@ struct RoadLabel {
 pub enum Action {
     Start,
     Continue,
-    Cross,
     TurnLeft,
     TurnRight,
     UTurn,
@@ -212,7 +211,13 @@ pub struct Maneuver {
     pub street_name: Option<String>,
     pub road_ref: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub crossing_streets: Vec<String>,
+    pub crossing_hints: Vec<CrossingHint>,
+}
+
+#[derive(Clone, serde::Serialize, schemars::JsonSchema)]
+pub struct CrossingHint {
+    pub street_name: String,
+    pub distance_from_maneuver_m: f64,
 }
 
 impl Maneuver {
@@ -222,7 +227,7 @@ impl Maneuver {
             distance_from_previous_step_m,
             street_name: label.name.as_deref().map(str::to_owned),
             road_ref: label.reference.as_deref().map(str::to_owned),
-            crossing_streets: Vec::new(),
+            crossing_hints: Vec::new(),
         }
     }
 }
@@ -435,13 +440,11 @@ fn directions(
         } else {
             Vec::new()
         };
-        if i > 0 && (names[i] != names[i - 1] || !crossing_streets.is_empty()) {
+        if i > 0 && names[i] != names[i - 1] {
             let incoming = bearing(pair[0], points[i - 1]) + 180.0;
             let outgoing = bearing(pair[0], pair[1]);
             let angle = (outgoing - incoming + 180.0).rem_euclid(360.0) - 180.0;
-            let action = if !crossing_streets.is_empty() {
-                Action::Cross
-            } else if angle.abs() >= U_TURN_THRESHOLD_DEG {
+            let action = if angle.abs() >= U_TURN_THRESHOLD_DEG {
                 Action::UTurn
             } else if angle < -STRAIGHT_THRESHOLD_DEG {
                 Action::TurnLeft
@@ -450,11 +453,21 @@ fn directions(
             } else {
                 Action::Continue
             };
-            let mut step = Maneuver::new(action, leg, names[i]);
-            step.crossing_streets = crossing_streets;
-            steps.push(step);
+            steps.push(Maneuver::new(action, leg, names[i]));
             leg = 0.0;
         }
+        steps
+            .last_mut()
+            .unwrap()
+            .crossing_hints
+            .extend(
+                crossing_streets
+                    .into_iter()
+                    .map(|street_name| CrossingHint {
+                        street_name,
+                        distance_from_maneuver_m: leg,
+                    }),
+            );
         leg += meters(pair[0], pair[1]);
     }
     steps.push(Maneuver::new(Action::Arrive, leg, &empty));

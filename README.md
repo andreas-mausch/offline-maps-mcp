@@ -129,9 +129,10 @@ Road results include `distance_m` and `maneuvers`. Each maneuver has an
 Missing names and references are `null`. For example:
 
 On unnamed paths, a junction with a named road branching to both sides
-can produce a `cross` maneuver with `crossing_streets`. Those names
-describe roads crossed, not the name of the path or a guarantee of a
-marked or legally usable crossing.
+can add optional `crossing_hints` to the preceding maneuver. Each hint
+contains the crossed `street_name` and `distance_from_maneuver_m` along
+the path. Hints do not split maneuvers or guarantee a marked or legally
+usable crossing.
 
 ```json
 {"action":"turn_left","distance_from_previous_step_m":607,"street_name":"Rödingsmarkt","road_ref":null}
