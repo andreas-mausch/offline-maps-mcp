@@ -23,10 +23,12 @@ works offline depends on the client and model you use.
      /absolute/path/to/Germany_hamburg_europe_2.obf
    ```
 
-Pass more `.obf` paths to load more maps. For Wikipedia articles, download
-and unzip the [Hamburg wiki map](https://download.osmand.net/download.php?wiki=yes&file=Germany_hamburg_europe_2.wiki.obf.zip)
-and add it as another argument. If you're unsure whether setup worked,
-ask your assistant: “Which maps are loaded?”
+Pass more `.obf` paths to load more maps. To check your setup, ask your
+assistant: “Which maps are loaded?”
+
+> [!TIP]
+> For offline Wikipedia articles, download and unzip the [Hamburg wiki map](https://download.osmand.net/download.php?wiki=yes&file=Germany_hamburg_europe_2.wiki.obf.zip)
+> and add it as another argument.
 
 ## Try it in Hamburg
 
@@ -38,7 +40,10 @@ ask your assistant: “Which maps are loaded?”
 ## What to expect
 
 - **Coverage comes from your maps.** The server searches the regions you load. Hamburg is the tested example.
-- **Routes are experimental.** The router can miss turns and does not enforce turn restrictions. Don't rely on it for navigation.
 - **Public transport without timetables.** Results show possible rides and mapped walks to, between, and from stops, not departure or arrival times.
+
+> [!WARNING]
+> Routing is experimental. The router can miss turns and does not enforce
+> turn restrictions. Don't rely on it for navigation.
 
 See the [technical reference](docs/reference.md) for OpenCode setup, tool inputs and outputs, routing details, and tests.
