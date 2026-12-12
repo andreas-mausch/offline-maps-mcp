@@ -249,6 +249,7 @@ async fn main() -> anyhow::Result<()> {
         let fields: Vec<_> = sections.iter().map(|&(field, _, _)| field).collect();
         let mut routing_blocks = 0;
         let mut routing_roads = 0;
+        let mut routing_sources = 0;
         for (field, offset, size) in sections.into_iter().filter(|s| matches!(s.0, 7..=9)) {
             use std::io::{Read, Seek, SeekFrom};
             let mut file = std::fs::File::open(&path)?;
@@ -258,16 +259,17 @@ async fn main() -> anyhow::Result<()> {
             ensure!(bytes.len() as u64 == size, "truncated OBF section");
             match field {
                 7 => address::read(&bytes, &mut addresses),
-                9 => routing::inspect(&bytes).map(|(blocks, roads)| {
+                9 => routing::inspect(&bytes).map(|(blocks, roads, sources)| {
                     routing_blocks += blocks;
                     routing_roads += roads;
+                    routing_sources += sources;
                 }),
                 _ => poi::read(&bytes, &mut pois),
             }
             .with_context(|| format!("cannot decode section {field} in {}", path.display()))?;
         }
         inventory.push(format!(
-            "{:?}: version {version}, sections {fields:?}, routing roads {routing_roads}, routing blocks {routing_blocks}",
+            "{:?}: version {version}, sections {fields:?}, routing roads {routing_roads}, routing sources {routing_sources}, routing blocks {routing_blocks}",
             path
         ));
     }

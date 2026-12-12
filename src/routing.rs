@@ -27,18 +27,43 @@ fn read_rules(section: &[u8]) -> Result<Rules<'_>> {
 }
 
 /// Count the encoded blocks in the routing section, excluding the separate HH index.
-pub fn inspect(section: &[u8]) -> Result<(usize, usize)> {
+pub fn inspect(section: &[u8]) -> Result<(usize, usize, usize)> {
     let mut blocks = 0;
     let mut roads = 0;
     let rules = read_rules(section)?;
+    let mut graph = Graph::default();
     for field in fields(section) {
         match field? {
             (15, Value::Bytes(_)) => blocks += 1,
-            (3, Value::Bytes(root)) => roads += tree(section, root, (0, 0), 0, &rules)?,
+            (3, Value::Bytes(root)) => roads += tree(section, root, (0, 0), 0, &rules, &mut graph)?,
             _ => {}
         }
     }
-    Ok((blocks, roads))
+    Ok((blocks, roads, graph.edges.len()))
+}
+
+type Point = (u32, u32);
+
+#[derive(Default)]
+struct Graph {
+    edges: HashMap<Point, Vec<Point>>,
+}
+
+impl Graph {
+    fn add(&mut self, points: &[Point], oneway: &str, roundabout: bool) {
+        for pair in points.windows(2) {
+            let (a, b) = (pair[0], pair[1]);
+            if a == b {
+                continue;
+            }
+            if oneway != "-1" {
+                self.edges.entry(a).or_default().push(b);
+            }
+            if !matches!(oneway, "yes" | "1" | "true") && !(oneway.is_empty() && roundabout) {
+                self.edges.entry(b).or_default().push(a);
+            }
+        }
+    }
 }
 
 fn tree(
@@ -47,6 +72,7 @@ fn tree(
     origin: (i64, i64),
     depth: usize,
     rules: &Rules<'_>,
+    graph: &mut Graph,
 ) -> Result<usize> {
     ensure!(depth < 64, "routing tree is too deep");
     let (mut x, mut y) = origin;
@@ -75,31 +101,39 @@ fn tree(
             .ok_or_else(|| anyhow::anyhow!("truncated routing block"))?;
         for field in fields(block) {
             if let (6, Value::Bytes(road)) = field? {
-                let mut has_geometry = false;
+                let mut geometry = Vec::new();
                 let mut is_highway = false;
+                let mut oneway = "";
+                let mut roundabout = false;
                 for field in fields(road) {
                     match field? {
                         (1, Value::Bytes(points)) => {
-                            decode_points(points, (x >> 4, y >> 4), |_| {})?;
-                            has_geometry |= !points.is_empty();
+                            decode_points(points, (x >> 4, y >> 4), |p| geometry.push(p))?;
                         }
                         (7, Value::Bytes(mut types)) => {
                             while !types.is_empty() {
                                 let id = crate::obf::varint(&mut types)?;
-                                is_highway |=
-                                    rules.get(&id).is_some_and(|&(tag, _)| tag == "highway");
+                                match rules.get(&id).copied() {
+                                    Some(("highway", _)) => is_highway = true,
+                                    Some(("oneway", value)) => oneway = value,
+                                    Some(("junction", "roundabout")) => roundabout = true,
+                                    _ => {}
+                                }
                             }
                         }
                         _ => {}
                     }
                 }
-                roads += usize::from(has_geometry && is_highway);
+                if is_highway && !geometry.is_empty() {
+                    roads += 1;
+                    graph.add(&geometry, oneway, roundabout);
+                }
             }
         }
     }
     for field in fields_with_fixed_offset(node, Some(5)) {
         if let (7, Value::Bytes(child)) = field? {
-            roads += tree(section, child, (x, y), depth + 1, rules)?;
+            roads += tree(section, child, (x, y), depth + 1, rules, graph)?;
         }
     }
     Ok(roads)
@@ -125,6 +159,29 @@ fn decode_points(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn respects_basic_oneway_and_roundabout_directions() {
+        let (a, b) = ((0, 0), (16, 0));
+        for (tag, roundabout, forward, reverse) in [
+            ("yes", false, true, false),
+            ("-1", false, false, true),
+            ("", true, true, false),
+            ("no", true, true, true),
+            ("", false, true, true),
+        ] {
+            let mut graph = Graph::default();
+            graph.add(&[a, a, b], tag, roundabout);
+            assert_eq!(
+                graph.edges.get(&a).map(Vec::as_slice),
+                forward.then_some(&[b][..])
+            );
+            assert_eq!(
+                graph.edges.get(&b).map(Vec::as_slice),
+                reverse.then_some(&[a][..])
+            );
+        }
+    }
 
     #[test]
     fn accumulates_signed_deltas_from_the_tile_origin() {
