@@ -27,18 +27,40 @@ fn read_rules(section: &[u8]) -> Result<Rules<'_>> {
 }
 
 /// Count the encoded blocks in the routing section, excluding the separate HH index.
-pub fn inspect(section: &[u8], graph: &mut Graphs) -> Result<(usize, usize)> {
+pub fn inspect(section: &[u8], graph: &mut Graphs) -> Result<(usize, usize, usize)> {
     let mut blocks = 0;
     let mut roads = 0;
+    let mut restrictions = 0;
     let rules = read_rules(section)?;
     for field in fields(section) {
         match field? {
-            (15, Value::Bytes(_)) => blocks += 1,
+            (15, Value::Bytes(block)) => {
+                blocks += 1;
+                restrictions += count_restrictions(block)?;
+            }
             (3, Value::Bytes(root)) => roads += tree(section, root, (0, 0), 0, &rules, graph)?,
             _ => {}
         }
     }
-    Ok((blocks, roads))
+    Ok((blocks, roads, restrictions))
+}
+
+fn count_restrictions(block: &[u8]) -> Result<usize> {
+    let mut count = 0;
+    for field in fields(block) {
+        let (7, Value::Bytes(record)) = field? else {
+            continue;
+        };
+        let mut present = 0;
+        for field in fields(record) {
+            if let (tag @ 1..=3, Value::Number(_)) = field? {
+                present |= 1 << tag;
+            }
+        }
+        ensure!(present == 0b1110, "incomplete turn restriction");
+        count += 1;
+    }
+    Ok(count)
 }
 
 type Point = (u32, u32);
@@ -307,6 +329,12 @@ fn decode_points(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn counts_complete_turn_restrictions_and_rejects_missing_fields() {
+        assert_eq!(count_restrictions(&[58, 6, 8, 1, 16, 0, 24, 2]).unwrap(), 1);
+        assert!(count_restrictions(&[58, 4, 8, 1, 16, 0]).is_err());
+    }
 
     #[test]
     fn distinguishes_footways_and_specific_access_overrides() {

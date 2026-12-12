@@ -305,6 +305,7 @@ async fn main() -> anyhow::Result<()> {
         let mut routing_blocks = 0;
         let mut transit = transit::Coverage::default();
         let mut routing_roads = 0;
+        let mut routing_restrictions = 0;
         for (field, offset, size) in sections.into_iter().filter(|s| matches!(s.0, 4 | 7..=9)) {
             use std::io::{Read, Seek, SeekFrom};
             let mut file = std::fs::File::open(&path)?;
@@ -317,9 +318,10 @@ async fn main() -> anyhow::Result<()> {
                     .read(&bytes)
                     .and_then(|()| transit::read_lines(&bytes, &mut lines)),
                 7 => address::read(&bytes, &mut addresses),
-                9 => routing::inspect(&bytes, &mut graph).map(|(blocks, roads)| {
+                9 => routing::inspect(&bytes, &mut graph).map(|(blocks, roads, restrictions)| {
                     routing_blocks += blocks;
                     routing_roads += roads;
+                    routing_restrictions += restrictions;
                 }),
                 _ => poi::read(&bytes, &mut pois),
             }
@@ -333,7 +335,7 @@ async fn main() -> anyhow::Result<()> {
                 |dt| dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
             );
         inventory.push(format!(
-            "{:?}: version {version}, sections {fields:?}, created {created}, routing roads {routing_roads}, transit routes {} ({} with stops, {} with schedules), routing blocks {routing_blocks}",
+            "{:?}: version {version}, sections {fields:?}, created {created}, routing roads {routing_roads}, encoded turn restrictions {routing_restrictions}, transit routes {} ({} with stops, {} with schedules), routing blocks {routing_blocks}",
             path, transit.routes, transit.with_stops, transit.with_schedule
         ));
     }
