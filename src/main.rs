@@ -9,6 +9,102 @@ use rmcp::handler::server::wrapper::Json;
 use rmcp::{ServerHandler, ServiceExt, model::ServerConfig, tool, tool_handler, tool_router};
 
 #[derive(serde::Serialize, schemars::JsonSchema)]
+struct Hits<T> {
+    hits: Vec<T>,
+}
+
+#[derive(serde::Serialize, schemars::JsonSchema)]
+struct Match<T> {
+    hit: Option<T>,
+}
+
+#[derive(serde::Serialize, schemars::JsonSchema)]
+struct Nearby<T> {
+    #[serde(flatten)]
+    place: T,
+    distance_m: f64,
+}
+
+#[derive(Clone, serde::Serialize, schemars::JsonSchema)]
+struct MapInfo {
+    path: String,
+    version: u64,
+    sections: Vec<u64>,
+    created_at: Option<String>,
+    routing_blocks: usize,
+    routing_roads: usize,
+    encoded_turn_restrictions: usize,
+    transit_routes: usize,
+    transit_routes_with_stops: usize,
+    transit_routes_with_schedules: usize,
+}
+
+#[derive(serde::Serialize, schemars::JsonSchema)]
+struct Maps {
+    maps: Vec<MapInfo>,
+}
+
+#[derive(serde::Serialize, schemars::JsonSchema)]
+struct Article {
+    name: String,
+    language: String,
+    html: String,
+}
+
+#[derive(serde::Serialize, schemars::JsonSchema)]
+struct AddressHit {
+    label: String,
+    city: String,
+    postcode: String,
+    lat: f64,
+    lon: f64,
+}
+
+impl From<&address::Address> for AddressHit {
+    fn from(a: &address::Address) -> Self {
+        Self {
+            label: a.label.clone(),
+            city: a.city.to_string(),
+            postcode: a.postcode.clone(),
+            lat: a.lat,
+            lon: a.lon,
+        }
+    }
+}
+
+#[derive(serde::Serialize, schemars::JsonSchema)]
+struct Category {
+    category: String,
+    subtype: String,
+}
+
+#[derive(serde::Serialize, schemars::JsonSchema)]
+struct PoiHit {
+    name: String,
+    categories: Vec<Category>,
+    lat: f64,
+    lon: f64,
+}
+
+impl From<&poi::Poi> for PoiHit {
+    fn from(p: &poi::Poi) -> Self {
+        Self {
+            name: p.name.clone(),
+            categories: p
+                .categories
+                .iter()
+                .map(|(category, subtype)| Category {
+                    category: category.clone(),
+                    subtype: subtype.clone(),
+                })
+                .collect(),
+            lat: p.lat,
+            lon: p.lon,
+        }
+    }
+}
+
+#[derive(serde::Serialize, schemars::JsonSchema)]
 struct RouteOutput {
     profile: routing::Profile,
     #[serde(flatten)]
@@ -33,7 +129,7 @@ enum RouteResult {
 }
 
 struct MapServer {
-    inventory: String,
+    inventory: Vec<MapInfo>,
     pois: Vec<poi::Poi>,
     addresses: Vec<address::Address>,
     address_latitudes: Vec<usize>,
@@ -90,7 +186,7 @@ impl MapServer {
         rmcp::handler::server::wrapper::Parameters(q): rmcp::handler::server::wrapper::Parameters<
             WikiQuery,
         >,
-    ) -> Result<String, rmcp::ErrorData> {
+    ) -> Result<Json<Match<Article>>, rmcp::ErrorData> {
         let query = q.query.trim().to_lowercase();
         if query.is_empty() || q.language.trim().is_empty() {
             return Err(rmcp::ErrorData::invalid_params(
@@ -98,7 +194,7 @@ impl MapServer {
                 None,
             ));
         }
-        let Some((poi, body)) = self
+        let Some((poi, (language, body))) = self
             .pois
             .iter()
             .filter(|p| !p.articles.is_empty() && p.name.to_lowercase().contains(&query))
@@ -106,15 +202,21 @@ impl MapServer {
                 p.articles
                     .iter()
                     .find(|(lang, _)| lang.eq_ignore_ascii_case(q.language.trim()))
-                    .map(|(_, body)| (p, body))
+                    .map(|article| (p, article))
             })
             .min_by_key(|(p, _)| p.name.to_lowercase() != query)
         else {
-            return Ok("No local article for this place and language".into());
+            return Ok(Json(Match { hit: None }));
         };
         let body =
             wiki_body(body).map_err(|e| rmcp::ErrorData::internal_error(e.to_string(), None))?;
-        Ok(format!("{}\n\n{body}", poi.name))
+        Ok(Json(Match {
+            hit: Some(Article {
+                name: poi.name.clone(),
+                language: language.clone(),
+                html: body,
+            }),
+        }))
     }
     #[tool(description = "Search local building addresses by street and house number")]
     fn search_addresses(
@@ -122,20 +224,22 @@ impl MapServer {
         rmcp::handler::server::wrapper::Parameters(q): rmcp::handler::server::wrapper::Parameters<
             PoiQuery,
         >,
-    ) -> String {
+    ) -> Json<Hits<AddressHit>> {
         let needle = q.query.trim().to_lowercase();
         if needle.is_empty() {
-            return String::new();
+            return Json(Hits { hits: Vec::new() });
         }
-        self.address_names
-            .candidates(&needle)
-            .into_iter()
-            .map(|i| &self.addresses[i])
-            .filter(|a| a.label.to_lowercase().contains(&needle))
-            .take(30)
-            .map(address::Address::display)
-            .collect::<Vec<_>>()
-            .join("\n")
+        Json(Hits {
+            hits: self
+                .address_names
+                .candidates(&needle)
+                .into_iter()
+                .map(|i| &self.addresses[i])
+                .filter(|a| a.label.to_lowercase().contains(&needle))
+                .take(30)
+                .map(AddressHit::from)
+                .collect(),
+        })
     }
 
     #[tool(description = "Find the nearest mapped building address within the given radius")]
@@ -144,7 +248,7 @@ impl MapServer {
         rmcp::handler::server::wrapper::Parameters(q): rmcp::handler::server::wrapper::Parameters<
             ReverseQuery,
         >,
-    ) -> Result<String, rmcp::ErrorData> {
+    ) -> Result<Json<Match<Nearby<AddressHit>>>, rmcp::ErrorData> {
         if !(-90.0..=90.0).contains(&q.lat)
             || !(-180.0..=180.0).contains(&q.lon)
             || !q.radius_m.is_finite()
@@ -163,18 +267,20 @@ impl MapServer {
         let last = self
             .address_latitudes
             .partition_point(|&i| self.addresses[i].lat <= q.lat + span);
-        Ok(self.address_latitudes[first..last]
-            .iter()
-            .filter_map(|&i| {
-                let a = &self.addresses[i];
-                let d = distance(q.lat, q.lon, a.lat, a.lon);
-                (d <= q.radius_m).then_some((d, i, a))
-            })
-            .min_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)))
-            .map_or_else(
-                || "No mapped address within radius".into(),
-                |(d, _, a)| format!("{}, {:.1} m", a.display(), d),
-            ))
+        Ok(Json(Match {
+            hit: self.address_latitudes[first..last]
+                .iter()
+                .filter_map(|&i| {
+                    let a = &self.addresses[i];
+                    let d = distance(q.lat, q.lon, a.lat, a.lon);
+                    (d <= q.radius_m).then_some((d, i, a))
+                })
+                .min_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)))
+                .map(|(distance_m, _, a)| Nearby {
+                    place: a.into(),
+                    distance_m,
+                }),
+        }))
     }
     #[tool(
         description = "Find all local POIs of an exact subtype within a radius in metres, nearest first"
@@ -184,7 +290,7 @@ impl MapServer {
         rmcp::handler::server::wrapper::Parameters(q): rmcp::handler::server::wrapper::Parameters<
             NearbyQuery,
         >,
-    ) -> Result<String, rmcp::ErrorData> {
+    ) -> Result<Json<Hits<Nearby<PoiHit>>>, rmcp::ErrorData> {
         if !(-90.0..=90.0).contains(&q.lat)
             || !(-180.0..=180.0).contains(&q.lon)
             || !q.radius_m.is_finite()
@@ -210,37 +316,48 @@ impl MapServer {
             })
             .collect::<Vec<_>>();
         hits.sort_by(|a, b| a.0.total_cmp(&b.0));
-        Ok(hits
-            .into_iter()
-            .map(|(d, p)| format!("{} ({:.6}, {:.6}), {:.1} m", p.name, p.lat, p.lon, d))
-            .collect::<Vec<_>>()
-            .join("\n"))
+        Ok(Json(Hits {
+            hits: hits
+                .into_iter()
+                .map(|(distance_m, p)| Nearby {
+                    place: p.into(),
+                    distance_m,
+                })
+                .collect(),
+        }))
     }
     #[tool(description = "Search local points of interest by name or subtype")]
     fn search_pois(
         &self,
         rmcp::handler::server::wrapper::Parameters(query): rmcp::handler::server::wrapper::Parameters<PoiQuery>,
-    ) -> String {
+    ) -> Result<Json<Hits<PoiHit>>, rmcp::ErrorData> {
         let needle = query.query.trim().to_lowercase();
         if needle.is_empty() {
-            return "A nonempty query is required".into();
+            return Err(rmcp::ErrorData::invalid_params(
+                "A nonempty query is required",
+                None,
+            ));
         }
-        self.pois
-            .iter()
-            .filter(|p| {
-                p.name.to_lowercase().contains(&needle)
-                    || p.categories
-                        .iter()
-                        .any(|(_, subtype)| subtype.to_lowercase() == needle)
-            })
-            .take(30)
-            .map(|p| format!("{} ({:.6}, {:.6}) {:?}", p.name, p.lat, p.lon, p.categories))
-            .collect::<Vec<_>>()
-            .join("\n")
+        Ok(Json(Hits {
+            hits: self
+                .pois
+                .iter()
+                .filter(|p| {
+                    p.name.to_lowercase().contains(&needle)
+                        || p.categories
+                            .iter()
+                            .any(|(_, subtype)| subtype.to_lowercase() == needle)
+                })
+                .take(30)
+                .map(PoiHit::from)
+                .collect(),
+        }))
     }
     #[tool(description = "List local OBF files and their top-level section field numbers")]
-    fn list_maps(&self) -> String {
-        self.inventory.clone()
+    fn list_maps(&self) -> Json<Maps> {
+        Json(Maps {
+            maps: self.inventory.clone(),
+        })
     }
 }
 
@@ -376,14 +493,19 @@ async fn main() -> anyhow::Result<()> {
         let created = created_ms
             .and_then(|ms| i64::try_from(ms).ok())
             .and_then(chrono::DateTime::from_timestamp_millis)
-            .map_or_else(
-                || "unknown".into(),
-                |dt| dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
-            );
-        inventory.push(format!(
-            "{:?}: version {version}, sections {fields:?}, created {created}, routing roads {routing_roads}, encoded turn restrictions {routing_restrictions}, transit routes {} ({} with stops, {} with schedules), routing blocks {routing_blocks}",
-            path, transit.routes, transit.with_stops, transit.with_schedule
-        ));
+            .map(|dt| dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
+        inventory.push(MapInfo {
+            path: path.to_string_lossy().into_owned(),
+            version,
+            sections: fields,
+            created_at: created,
+            routing_blocks,
+            routing_roads,
+            encoded_turn_restrictions: routing_restrictions,
+            transit_routes: transit.routes,
+            transit_routes_with_stops: transit.with_stops,
+            transit_routes_with_schedules: transit.with_schedule,
+        });
     }
     ensure!(
         !inventory.is_empty(),
@@ -392,7 +514,7 @@ async fn main() -> anyhow::Result<()> {
     let mut address_latitudes: Vec<_> = (0..addresses.len()).collect();
     address_latitudes.sort_unstable_by(|&a, &b| addresses[a].lat.total_cmp(&addresses[b].lat));
     MapServer {
-        inventory: inventory.join("\n"),
+        inventory,
         pois,
         addresses,
         address_latitudes,

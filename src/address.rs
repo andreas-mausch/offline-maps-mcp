@@ -144,15 +144,6 @@ pub struct Address {
     pub lon: f64,
 }
 
-impl Address {
-    pub fn display(&self) -> String {
-        format!(
-            "{}, {} {} ({:.6}, {:.6})",
-            self.label, self.postcode, self.city, self.lat, self.lon
-        )
-    }
-}
-
 pub fn read(bytes: &[u8], result: &mut Vec<Address>, index: &mut NameIndex) -> Result<()> {
     let mut streets = HashMap::new();
     for field in fields(bytes) {

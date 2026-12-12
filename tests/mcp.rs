@@ -85,7 +85,10 @@ fn hamburg_route() {
 }
 
 fn route(path: &std::path::Path, arguments: &str) -> rmcp::serde_json::Value {
-    let line = call(path, "route", arguments);
+    call(path, "route", arguments)
+}
+
+fn structured(line: String) -> rmcp::serde_json::Value {
     let response: rmcp::serde_json::Value = rmcp::serde_json::from_str(&line).unwrap();
     let result = &response["result"];
     assert_eq!(result["isError"], false, "{line}");
@@ -97,7 +100,7 @@ fn route(path: &std::path::Path, arguments: &str) -> rmcp::serde_json::Value {
     structured.clone()
 }
 
-fn call(path: &std::path::Path, tool: &str, arguments: &str) -> String {
+fn call(path: &std::path::Path, tool: &str, arguments: &str) -> rmcp::serde_json::Value {
     let mut child = Command::new(env!("CARGO_BIN_EXE_geo-osm-obf-mcp"))
         .arg(path)
         .stdin(Stdio::piped())
@@ -115,7 +118,7 @@ fn call(path: &std::path::Path, tool: &str, arguments: &str) -> String {
         r#"{{"jsonrpc":"2.0","method":"notifications/initialized"}}"#
     )
     .unwrap();
-    if tool == "route" {
+    {
         writeln!(input, r#"{{"jsonrpc":"2.0","id":3,"method":"tools/list"}}"#).unwrap();
         line.clear();
         output.read_line(&mut line).unwrap();
@@ -124,7 +127,7 @@ fn call(path: &std::path::Path, tool: &str, arguments: &str) -> String {
             .as_array()
             .unwrap()
             .iter()
-            .find(|tool| tool["name"] == "route")
+            .find(|entry| entry["name"] == tool)
             .unwrap();
         assert!(route["outputSchema"].is_object(), "{route}");
     }
@@ -133,7 +136,7 @@ fn call(path: &std::path::Path, tool: &str, arguments: &str) -> String {
     output.read_line(&mut line).unwrap();
     drop(input);
     assert!(child.wait().unwrap().success());
-    line
+    structured(line)
 }
 
 #[test]
@@ -141,17 +144,11 @@ fn call(path: &std::path::Path, tool: &str, arguments: &str) -> String {
 fn hamburg_inventory() {
     let path = std::env::var_os("HAMBURG_OBF").expect("set HAMBURG_OBF to the extracted map");
     let response = call(path.as_ref(), "list_maps", "{}");
-    assert!(response.contains("version 2, sections ["), "{response}");
-    let count = response
-        .split_once("routing blocks ")
-        .and_then(|(_, tail)| tail.split('"').next())
-        .and_then(|n| n.parse::<usize>().ok());
-    assert!(count.is_some_and(|n| n > 0), "{response}");
-    let roads = response
-        .split_once("routing roads ")
-        .and_then(|(_, tail)| tail.split(',').next())
-        .and_then(|n| n.parse::<usize>().ok());
-    assert!(roads.is_some_and(|n| n > 1000), "{response}");
+    let map = &response["maps"][0];
+    assert_eq!(map["version"], 2);
+    assert!(!map["sections"].as_array().unwrap().is_empty());
+    assert!(map["routing_blocks"].as_u64().unwrap() > 0);
+    assert!(map["routing_roads"].as_u64().unwrap() > 1000);
 }
 
 #[test]
@@ -160,7 +157,12 @@ fn hamburg_michel() {
     let path = std::env::var_os("HAMBURG_OBF").expect("set HAMBURG_OBF to the extracted map");
     let response = call(path.as_ref(), "search_pois", r#"{"query":"Michaelis"}"#);
     assert!(
-        response.contains("St. Michaelis") && response.contains("53.54"),
+        response["hits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["name"].as_str().unwrap().contains("St. Michaelis")
+                && (53.54..53.55).contains(&p["lat"].as_f64().unwrap())),
         "{response}"
     );
 }
@@ -174,10 +176,14 @@ fn hamburg_cafes_near_michel() {
         "nearby_pois",
         r#"{"lat":53.5484,"lon":9.9788,"radius_m":500,"subtype":"cafe"}"#,
     );
-    assert!(
-        response.contains(" m") && response.contains("53.54"),
-        "{response}"
-    );
+    let hits = response["hits"].as_array().unwrap();
+    assert!(!hits.is_empty());
+    let distances = hits
+        .iter()
+        .map(|p| p["distance_m"].as_f64().unwrap())
+        .collect::<Vec<_>>();
+    assert!(distances.is_sorted());
+    assert!(distances.iter().all(|d| *d <= 500.0));
 }
 
 #[test]
@@ -189,21 +195,26 @@ fn hamburg_michel_address() {
         "search_addresses",
         r#"{"query":"Englische Planke 1"}"#,
     );
-    let hit = forward
-        .split(r"\n")
-        .find_map(|line| {
-            line.split_once("Englische Planke 1, ")
-                .and_then(|(_, s)| s.split_once('('))
-                .and_then(|(_, s)| s.split_once(')'))
-        })
+    let hit = forward["hits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|hit| hit["label"] == "Englische Planke 1")
         .unwrap_or_else(|| panic!("{forward}"));
-    let (lat, lon) = hit.0.split_once(", ").unwrap();
+    let (lat, lon) = (&hit["lat"], &hit["lon"]);
     let reverse = call(
         path.as_ref(),
         "reverse_geocode",
         &format!(r#"{{"lat":{lat},"lon":{lon},"radius_m":10}}"#),
     );
-    assert!(reverse.contains("Englische Planke 1,"), "{reverse}");
+    assert_eq!(reverse["hit"]["label"], "Englische Planke 1");
+    assert!(reverse["hit"]["distance_m"].as_f64().unwrap() < 1.0);
+    let missing = call(
+        path.as_ref(),
+        "reverse_geocode",
+        r#"{"lat":0,"lon":0,"radius_m":10}"#,
+    );
+    assert_eq!(missing, rmcp::serde_json::json!({"hit":null}));
 }
 
 #[test]
@@ -216,9 +227,8 @@ fn hamburg_michel_wiki() {
         "search_wiki",
         r#"{"query":"Michaelis","language":"de"}"#,
     );
-    assert!(
-        response.contains("Michaelis") && response.contains("<p"),
-        "{}",
-        response.chars().take(500).collect::<String>()
-    );
+    let hit = &response["hit"];
+    assert_eq!(hit["language"], "de");
+    assert!(hit["name"].as_str().unwrap().contains("Michaelis"));
+    assert!(hit["html"].as_str().unwrap().contains("<p"));
 }

@@ -61,6 +61,17 @@ the OBF header, not the filesystem, and does not guarantee data freshness.
 
 ## MCP tool reference
 
+All seven tools advertise an `outputSchema` and return `structuredContent`.
+The text block contains the same data serialized as JSON for clients that
+only read text blocks. The local transport remains MCP over stdio.
+
+- `list_maps`: `maps` contains map metadata and coverage counts.
+- `search_addresses`, `search_pois`, and `nearby_pois`: `hits` is an
+  array, empty when there are no matches. Nearby hits include `distance_m`.
+- `reverse_geocode`: `hit` is an address with `distance_m`, or `null`.
+- `search_wiki`: `hit` contains `name`, `language`, and `html`, or is `null`.
+- `route`: see the road, transit, and no-route results below.
+
 | Tool                | Required arguments                             | Optional arguments |
 | ------------------- | ---------------------------------------------- | ------------------ |
 | `list_maps`         | None (`{}`)                                    | None               |
