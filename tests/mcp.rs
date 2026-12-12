@@ -5,6 +5,27 @@ use std::{
 
 #[test]
 #[ignore = "requires the local Hamburg standard map"]
+fn hamburg_transit_with_one_transfer() {
+    let path = std::env::var_os("HAMBURG_OBF").expect("set HAMBURG_OBF");
+    let response = call(
+        path.as_ref(),
+        "route",
+        r#"{"profile":"transit","start_lat":53.5484,"start_lon":9.9788,"end_lat":53.49,"end_lon":9.9}"#,
+    );
+    assert!(response.contains("board at Michaeliskirche"), "{response}");
+    assert_eq!(
+        response.matches("Transfer to line").count(),
+        1,
+        "{response}"
+    );
+    assert!(
+        response.contains("alight at Georg-Heyken-Straße"),
+        "{response}"
+    );
+}
+
+#[test]
+#[ignore = "requires the local Hamburg standard map"]
 fn hamburg_direct_transit() {
     let path = std::env::var_os("HAMBURG_OBF").expect("set HAMBURG_OBF");
     let response = call(
