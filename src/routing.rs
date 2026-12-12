@@ -325,6 +325,60 @@ impl RoadLabel {
     }
 }
 
+const CAR_MAX_SPEED_KMH: f64 = 110.0;
+
+#[cfg(test)]
+#[test]
+fn car_prefers_a_longer_but_faster_road() {
+    let a = (1 << 30, 1 << 30);
+    let b = (a.0 + 1600, a.1 + 1600);
+    let c = (a.0 + 3200, a.1);
+    let mut graph = Graph::default();
+    let road = |kind: &str| RoadLabel {
+        highway: Some(kind.into()),
+        ..Default::default()
+    };
+    graph.add(&[a, c], "", false, &road("residential"));
+    graph.add(&[a, b, c], "", false, &road("motorway"));
+    let tile = Arc::new(crate::MapBlock::Road(graph));
+    let route = |profile, filters: &crate::filters::TypeFilters| {
+        Graph::search(a, c, profile, filters, |_| Ok(tile.clone()))
+            .unwrap()
+            .unwrap()
+    };
+    let car = route(Profile::Car, &Default::default());
+    let foot = route(Profile::Foot, &Default::default());
+    assert_eq!(car.points, vec![coords(a), coords(b), coords(c)]);
+    assert_eq!(foot.points, vec![coords(a), coords(c)]);
+    assert!(car.meters > foot.meters);
+    assert!(foot.estimated_duration_s.is_none());
+    let filtered = route(
+        Profile::Car,
+        &crate::filters::TypeFilters {
+            exclude: ["motorway".into()].into(),
+            ..Default::default()
+        },
+    );
+    assert_eq!(filtered.points, foot.points);
+    assert!(car.estimated_duration_s.unwrap() < filtered.estimated_duration_s.unwrap());
+}
+
+fn car_speed_kmh(highway: Option<&str>) -> f64 {
+    // Class defaults based on OsmAnd's car profile, not legal speed limits.
+    match highway {
+        Some("motorway") => CAR_MAX_SPEED_KMH,
+        Some("motorway_link" | "trunk") => 100.0,
+        Some("trunk_link") => 90.0,
+        Some("primary" | "primary_link") => 65.0,
+        Some("secondary" | "secondary_link") => 60.0,
+        Some("tertiary" | "tertiary_link") => 45.0,
+        Some("service") => 30.0,
+        Some("living_street") => 25.0,
+        Some("track") => 15.0,
+        _ => 35.0,
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Action {
@@ -375,6 +429,7 @@ impl Maneuver {
 #[derive(Clone)]
 pub struct RoadRoute {
     pub meters: f64,
+    pub estimated_duration_s: Option<f64>,
     pub points: Vec<Coordinates>,
     pub directions: Vec<Maneuver>,
 }
@@ -437,17 +492,25 @@ impl Graph {
     pub fn search(
         start: Point,
         end: Point,
-        limit: u64,
+        profile: Profile,
         filters: &crate::filters::TypeFilters,
         mut tile: impl FnMut(Point) -> Result<Arc<crate::MapBlock>>,
     ) -> Result<Option<RoadRoute>> {
         use std::{cmp::Reverse, collections::BinaryHeap};
+        let timed = profile == Profile::Car;
+        // Costs are microseconds for cars and millimetres otherwise.
+        const MICROS_PER_SECOND: f64 = 1_000_000.0;
         let goal = coords(end);
         let estimate = |p| {
+            let distance = meters(coords(p), goal);
+            if timed {
+                // The fastest possible speed is a lower bound on remaining cost.
+                return (distance * 3.6 * MICROS_PER_SECOND / CAR_MAX_SPEED_KMH) as u64;
+            }
             // OBF vertices are on the 16-unit grid. Even at the Mercator
             // latitude limit distinct vertices are over 25 mm apart, so
             // scaling by 0.98 covers rounding down by up to half a mm per edge.
-            (meters(coords(p), goal) * 980.0) as u64
+            (distance * 980.0) as u64
         };
         let mut queue = BinaryHeap::from([Reverse((estimate(start), 0, start))]);
         let mut visited = HashMap::from([(start, (0, None::<(Point, Edge)>))]);
@@ -484,7 +547,12 @@ impl Graph {
                     return Err(e);
                 }
                 return Ok(Some(RoadRoute {
-                    meters: cost as f64 / 1000.,
+                    meters: points
+                        .windows(2)
+                        .map(|pair| (meters(pair[0], pair[1]) * 1000.0).round())
+                        .sum::<f64>()
+                        / 1000.0,
+                    estimated_duration_s: timed.then_some(cost as f64 / MICROS_PER_SECOND),
                     points,
                     directions: steps,
                 }));
@@ -512,9 +580,15 @@ impl Graph {
                 .filter(|e| filters.allows(e.label.highway.as_deref()))
             {
                 let next = edge.to;
-                let candidate = cost + (meters(coords(p), coords(next)) * 1000.).round() as u64;
-                if candidate <= limit && visited.get(&next).is_none_or(|(old, _)| candidate < *old)
-                {
+                let distance = meters(coords(p), coords(next));
+                let edge_cost = if timed {
+                    let speed = car_speed_kmh(edge.label.highway.as_deref());
+                    (distance * 3.6 * MICROS_PER_SECOND / speed).ceil() as u64
+                } else {
+                    (distance * 1000.0).round() as u64
+                };
+                let candidate = cost + edge_cost;
+                if visited.get(&next).is_none_or(|(old, _)| candidate < *old) {
                     visited.insert(next, (candidate, Some((p, edge.clone()))));
                     queue.push(Reverse((
                         candidate.saturating_add(estimate(next)),
@@ -628,6 +702,7 @@ impl Graph {
         });
         RoadRoute {
             meters: cost as f64 / 1000.0,
+            estimated_duration_s: None,
             points,
             directions,
         }

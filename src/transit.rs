@@ -132,6 +132,7 @@ pub fn itineraries(
                     let route = if from == to {
                         RoadRoute {
                             meters: 0.0,
+                            estimated_duration_s: None,
                             points: vec![from],
                             directions: Vec::new(),
                         }
@@ -506,6 +507,7 @@ mod tests {
             b.iter()
                 .map(|&b| {
                     Some(RoadRoute {
+                        estimated_duration_s: None,
                         meters: gap(a, b),
                         points: vec![a, b],
                         directions: Vec::new(),

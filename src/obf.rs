@@ -64,6 +64,9 @@ fn fixed<const N: usize>(input: &mut impl Read) -> Result<[u8; N]> {
 
 pub type Section = (u64, u64, u64);
 
+/// OsmAndStructure.hhRoutingIndex in OsmAnd's OBF schema.
+pub const HH_ROUTING_FIELD: u64 = 10;
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct Directory {
     pub version: u64,

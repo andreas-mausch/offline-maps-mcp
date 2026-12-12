@@ -35,6 +35,8 @@ struct MapInfo {
     path: String,
     version: u64,
     sections: Vec<u64>,
+    /// Number of Hierarchical Highway routing sections present, not used for routing.
+    hh_routing_sections: usize,
     created_at: Option<String>,
     #[serde(flatten, skip_serializing_if = "Option::is_none")]
     coverage: Option<Coverage>,
@@ -149,6 +151,9 @@ struct RouteOutput {
 enum RouteResult {
     Road {
         distance_m: f64,
+        /// Car only: estimate using street classes, not traffic or posted speed limits.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        estimated_duration_s: Option<f64>,
         maneuvers: Vec<routing::Maneuver>,
         #[serde(skip_serializing_if = "Option::is_none")]
         geometry: Option<Vec<routing::Coordinates>>,
@@ -304,7 +309,7 @@ impl MapServer {
         else {
             return Ok(None);
         };
-        routing::Graph::search(a, b, u64::MAX, filters, |p| self.road_tile(profile, p))
+        routing::Graph::search(a, b, profile, filters, |p| self.road_tile(profile, p))
     }
     fn cache_addresses(
         &self,
@@ -428,6 +433,7 @@ impl MapServer {
                 .map_err(|e| rmcp::ErrorData::internal_error(format!("{e:#}"), None))?
                 .map(|route| RouteResult::Road {
                     distance_m: route.meters,
+                    estimated_duration_s: route.estimated_duration_s,
                     maneuvers: route.directions,
                     geometry: q.include_geometry.then_some(route.points),
                 })
@@ -1006,6 +1012,10 @@ async fn main() -> anyhow::Result<()> {
             path: path.to_string_lossy().into_owned(),
             version,
             sections: sections.iter().map(|s| s.0).collect(),
+            hh_routing_sections: sections
+                .iter()
+                .filter(|s| s.0 == obf::HH_ROUTING_FIELD)
+                .count(),
             created_at: created_ms
                 .and_then(|ms| i64::try_from(ms).ok())
                 .and_then(chrono::DateTime::from_timestamp_millis)

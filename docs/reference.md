@@ -163,8 +163,12 @@ Pass it as an additional server argument. Call `search_wiki` with
 `{"query":"Michaelis","language":"de"}` to read the article HTML
 stored in that map. The server does not fetch linked images or pages.
 
-`route` finds the shortest road graph path between mapped
-vertices within 100 metres of the supplied endpoints. For example,
+`route` finds a path between mapped vertices within 100 metres of the
+supplied endpoints. The car profile minimizes estimated driving time
+using speeds by road class. It does not use posted speed limits, traffic,
+or delays at intersections. Bicycle and foot still minimize distance.
+The `list_maps` response reports `hh_routing_sections` per map; the router
+does not use these precomputed OsmAnd indexes yet. For example,
 from the Michel towards a nearby road west of Hamburg City Hall:
 
 ```json
@@ -176,7 +180,8 @@ The tool advertises an `outputSchema` and returns `structuredContent`,
 with the same JSON in a text block for older clients. Every result has
 `profile` and `status`: `road`, `transit`, or `no_route`.
 
-Road results include `distance_m` and `maneuvers`. Each maneuver has an
+Road results include `distance_m` and `maneuvers`. Car results also include
+the class-based estimate `estimated_duration_s`. Each maneuver has an
 `action`, `distance_from_previous_step_m`, `street_name`, and `road_ref`.
 Missing names and references are `null`. `way_type` is the OBF highway
 tag of the segment entered. For unnamed turns, `toward_street_name`
