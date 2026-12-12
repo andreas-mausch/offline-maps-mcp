@@ -15,7 +15,10 @@ fn hamburg_transit_michel_to_elbphilharmonie() {
     assert_eq!(response["schedule_checked"], false);
     let options = response["itineraries"].as_array().unwrap();
     assert_eq!(options[0]["transfers"], 0);
-    assert_eq!(options[0]["legs"][1]["alight"], "Am Kaiserkai (Elbphilharmonie)");
+    assert_eq!(
+        options[0]["legs"][1]["alight"],
+        "Am Kaiserkai (Elbphilharmonie)"
+    );
     let transfer = options.iter().find(|i| i["transfers"] == 1).unwrap();
     let legs = transfer["legs"].as_array().unwrap();
     assert_eq!(
@@ -37,14 +40,8 @@ fn hamburg_transit_michel_to_elbphilharmonie() {
         assert!(leg["distance_m"].as_f64().unwrap() > 0.0);
         assert!(!leg["geometry"].as_array().unwrap().is_empty());
     }
-    assert_eq!(
-        legs[0]["from"],
-        rmcp::serde_json::json!([53.5484, 9.9788])
-    );
-    assert_eq!(
-        legs[4]["to"],
-        rmcp::serde_json::json!([53.5413, 9.9841])
-    );
+    assert_eq!(legs[0]["from"], rmcp::serde_json::json!([53.5484, 9.9788]));
+    assert_eq!(legs[4]["to"], rmcp::serde_json::json!([53.5413, 9.9841]));
 }
 
 #[test]
