@@ -3,11 +3,13 @@
 ## Open
 
 - Apply OBF road turn restrictions and verify them with routing tests.
-- Check walkable connections for transfers between transit platforms.
+- Improve transit snapping and model station entrances and platforms.
 - Add optional local GTFS import for timetable-aware public transport
   routing. Keep OBF-only routing available without a timetable.
 
 ## Done
+
+- 2026-12-12: Add foot-graph access, transfers, and egress to transit routes.
 
 - 2026-12-12: Implemented the section directory and MCP inventory.
 - 2026-12-12: Verified the Hamburg standard OBF through MCP.

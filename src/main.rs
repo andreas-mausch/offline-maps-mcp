@@ -121,7 +121,7 @@ enum RouteResult {
         geometry: Option<Vec<routing::Coordinates>>,
     },
     Transit {
-        legs: Vec<transit::Leg>,
+        itineraries: Vec<transit::Itinerary>,
         schedule_checked: bool,
         walking_paths_checked: bool,
     },
@@ -166,14 +166,19 @@ impl MapServer {
                 geometry: q.include_geometry.then_some(route.points),
             })
         } else {
-            transit::direct(&self.lines, start, end)
-                .or_else(|| transit::one_transfer(&self.lines, start, end))
-                .or_else(|| transit::multiple_transfers(&self.lines, start, end))
-                .map(|legs| RouteResult::Transit {
-                    legs,
-                    schedule_checked: false,
-                    walking_paths_checked: false,
-                })
+            let foot = self.graph.get(routing::Profile::Foot).expect("foot graph");
+            let itineraries = transit::itineraries(
+                &self.lines,
+                start,
+                end,
+                q.include_geometry,
+                |a, b, limit| foot.walk(a, b, limit),
+            );
+            (!itineraries.is_empty()).then_some(RouteResult::Transit {
+                itineraries,
+                schedule_checked: false,
+                walking_paths_checked: true,
+            })
         };
         Ok(Json(RouteOutput {
             profile: q.profile,
@@ -370,7 +375,7 @@ struct PoiQuery {
 struct RouteQuery {
     #[serde(default)]
     profile: routing::Profile,
-    /// Include road geometry as [latitude, longitude] pairs. Ignored for transit.
+    /// Include road and walking geometry as [latitude, longitude] pairs.
     #[serde(default)]
     include_geometry: bool,
     start_lat: f64,
@@ -513,6 +518,7 @@ async fn main() -> anyhow::Result<()> {
     );
     let mut address_latitudes: Vec<_> = (0..addresses.len()).collect();
     address_latitudes.sort_unstable_by(|&a, &b| addresses[a].lat.total_cmp(&addresses[b].lat));
+    graph.index_walk_vertices();
     MapServer {
         inventory,
         pois,

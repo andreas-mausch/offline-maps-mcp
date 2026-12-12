@@ -5,44 +5,57 @@ use std::{
 
 #[test]
 #[ignore = "requires the local Hamburg standard map"]
-fn hamburg_transit_with_multiple_transfers() {
+fn hamburg_transit_michel_to_elbphilharmonie() {
     let path = std::env::var_os("HAMBURG_OBF").expect("set HAMBURG_OBF");
     let response = route(
         path.as_ref(),
-        r#"{"profile":"transit","start_lat":53.5484,"start_lon":9.9788,"end_lat":53.49,"end_lon":10.04}"#,
+        r#"{"profile":"transit","start_lat":53.5484,"start_lon":9.9788,"end_lat":53.5413,"end_lon":9.9841,"include_geometry":true}"#,
     );
-    assert!(response["legs"].as_array().unwrap().len() >= 3);
-    assert!(response.to_string().contains("Goetjensorter Deich"));
+    assert_eq!(response["status"], "transit");
+    assert_eq!(response["schedule_checked"], false);
+    let options = response["itineraries"].as_array().unwrap();
+    assert_eq!(options[0]["transfers"], 0);
+    assert_eq!(options[0]["legs"][1]["alight"], "Am Kaiserkai (Elbphilharmonie)");
+    let transfer = options.iter().find(|i| i["transfers"] == 1).unwrap();
+    let legs = transfer["legs"].as_array().unwrap();
+    assert_eq!(
+        legs.iter()
+            .map(|l| l["mode"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["walk", "ride", "walk", "ride", "walk"]
+    );
+    assert_eq!(legs[1]["line"], "608");
+    assert_eq!(legs[3]["line"], "U3");
+    assert!(
+        transfer["walking_distance_m"].as_f64().unwrap()
+            < options[0]["walking_distance_m"].as_f64().unwrap()
+    );
+    for pair in legs.windows(2) {
+        assert_eq!(pair[0]["to"], pair[1]["from"]);
+    }
+    for leg in legs.iter().filter(|l| l["mode"] == "walk") {
+        assert!(leg["distance_m"].as_f64().unwrap() > 0.0);
+        assert!(!leg["geometry"].as_array().unwrap().is_empty());
+    }
+    assert_eq!(
+        legs[0]["from"],
+        rmcp::serde_json::json!([53.5484, 9.9788])
+    );
+    assert_eq!(
+        legs[4]["to"],
+        rmcp::serde_json::json!([53.5413, 9.9841])
+    );
 }
 
 #[test]
 #[ignore = "requires the local Hamburg standard map"]
-fn hamburg_transit_with_one_transfer() {
+fn hamburg_transit_rejects_incomplete_itinerary() {
     let path = std::env::var_os("HAMBURG_OBF").expect("set HAMBURG_OBF");
     let response = route(
         path.as_ref(),
         r#"{"profile":"transit","start_lat":53.5484,"start_lon":9.9788,"end_lat":53.49,"end_lon":9.9}"#,
     );
-    let legs = response["legs"].as_array().unwrap();
-    assert_eq!(legs.len(), 2);
-    assert_eq!(legs[0]["board"], "Michaeliskirche");
-    assert_eq!(legs[1]["alight"], "Georg-Heyken-Straße");
-    assert!(legs[1]["transfer_gap_m"].is_number());
-}
-
-#[test]
-#[ignore = "requires the local Hamburg standard map"]
-fn hamburg_direct_transit() {
-    let path = std::env::var_os("HAMBURG_OBF").expect("set HAMBURG_OBF");
-    let response = route(
-        path.as_ref(),
-        r#"{"profile":"transit","start_lat":53.5484,"start_lon":9.9788,"end_lat":53.5528,"end_lon":10.0067}"#,
-    );
-    assert_eq!(response["status"], "transit");
-    assert_eq!(response["schedule_checked"], false);
-    assert_eq!(response["walking_paths_checked"], false);
-    assert_eq!(response["legs"].as_array().unwrap().len(), 1);
-    assert!(response["legs"][0]["stop_count"].is_number());
+    assert_eq!(response["status"], "no_route", "{response}");
 }
 
 #[test]

@@ -18,9 +18,9 @@ access or an external maps API at runtime.
 - One `route` tool supports `car`, `bicycle`, `foot`, and `transit`.
   Road routing uses basic access rules and does not enforce turn
   restrictions. Do not rely on it for navigation.
-- Transit routing finds direct trips and trips with multiple transfers
-  from the mapped stop sequences. It does not check service times or
-  verify walking paths between stops. GTFS import is not implemented.
+- Transit routing combines mapped stop sequences with paths on the foot
+  graph. Endpoint snapping and incomplete station mapping limit accuracy.
+  Neither service times nor indoor accessibility are verified.
 
 The server has been exercised through OpenCode with the Hamburg maps.
 Hamburg is the integration test case, not a guarantee of coverage or
@@ -133,23 +133,29 @@ Missing names and references are `null`. For example:
 ```
 
 Set `include_geometry: true` to include the road geometry as
-`[latitude, longitude]` pairs. It defaults to `false` and does not affect
-transit results. Turn cues
+`[latitude, longitude]` pairs. It defaults to `false` and also applies to
+walking legs in transit results. Turn cues
 are estimated from the path angle where the street label changes. They
 can miss turns on same-named or unnamed roads and do not count roundabout
 exits. Conditional access and turn restrictions are not checked. Do not
 use these directions for navigation.
 
 Set `profile` to `transit` for public transport. The same endpoint
-parameters apply. It prefers a direct line, then one change, then
-searches for itineraries with more changes. Transfers are between
-same-named stops at most 150 metres apart in a straight
-line. It does not verify walking paths between platforms. It looks for stops
-within 800 metres of each endpoint and does not check service times.
-Transit results include `legs` with `line`, `direction`, `board`,
-`alight`, `stop_count`, and `transfer_gap_m` (straight-line distance from
-the previous leg, or `null` for the first leg). `schedule_checked` and
-`walking_paths_checked` are both `false`.
+parameters apply. The response contains `itineraries` with ordered
+`walk` and `ride` legs, transfer counts, and total walking distances.
+It searches up to three transfers and offers more-transfer alternatives
+when they reduce walking. A per-stop ranking penalty discourages transit
+detours; it is not a travel-time estimate. `schedule_checked` is `false`.
+
+Endpoint stop candidates are within 800 m in a straight line. Transfer
+candidates have the same name and are within 150 m. Non-coincident points
+need a foot-graph path (up to 1,600 m at endpoints or 400 m at transfers).
+If no candidate itinerary satisfies these checks, the result is `no_route`.
+Walk legs include maneuvers and expose unrouted endpoint snap gaps as
+`start_snap_m` and `end_snap_m`. `distance_m` is the mapped path length;
+the itinerary's `walking_distance_m` includes the gaps for ranking.
+`walking_paths_checked` refers to graph connectivity, not verified
+platform access or the snap gaps.
 
 ## Tests
 

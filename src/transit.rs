@@ -1,4 +1,5 @@
 use crate::poi::{Value, fields};
+use crate::routing::{Coordinates, RoadRoute};
 use anyhow::Result;
 
 const MAX_ENDPOINT_METERS: f64 = 800.0;
@@ -17,33 +18,104 @@ pub struct Line {
 }
 
 #[derive(serde::Serialize, schemars::JsonSchema)]
-pub struct Leg {
-    pub line: String,
-    pub direction: String,
-    pub board: String,
-    pub alight: String,
-    pub stop_count: usize,
-    pub transfer_gap_m: Option<f64>,
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum Leg {
+    Ride {
+        line: String,
+        direction: String,
+        board: String,
+        alight: String,
+        from: Coordinates,
+        to: Coordinates,
+        stop_count: usize,
+    },
+    Walk {
+        from: Coordinates,
+        to: Coordinates,
+        distance_m: f64,
+        start_snap_m: f64,
+        end_snap_m: f64,
+        maneuvers: Vec<crate::routing::Maneuver>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        geometry: Option<Vec<Coordinates>>,
+    },
 }
 
-fn leg(line: &Line, board: usize, exit: usize, previous: Option<&Stop>) -> Leg {
-    let start = &line.stops[board];
-    Leg {
-        line: line.reference.clone(),
-        direction: line.stops.last().expect("leg has stops").name.clone(),
-        board: start.name.clone(),
-        alight: line.stops[exit].name.clone(),
-        stop_count: exit - board,
-        transfer_gap_m: previous
-            .map(|stop| crate::distance(stop.lat, stop.lon, start.lat, start.lon)),
+#[derive(serde::Serialize, schemars::JsonSchema)]
+pub struct Itinerary {
+    pub legs: Vec<Leg>,
+    pub walking_distance_m: f64,
+    pub transfers: usize,
+}
+
+type WalkId = usize;
+
+#[derive(Clone, Default)]
+struct Path {
+    walks: Vec<WalkId>,
+    rides: Vec<(usize, usize, usize)>,
+    walking_m: f64,
+    stops: usize,
+}
+
+impl Path {
+    fn score(&self) -> f64 {
+        // Avoid large transit detours just to save a few metres of walking.
+        // This is a ranking penalty, not a travel time or a ride distance.
+        const RIDE_STOP_PENALTY: f64 = 80.0;
+        self.walking_m + self.stops as f64 * RIDE_STOP_PENALTY
+    }
+
+    fn better_than(&self, other: &Self) -> bool {
+        (self.score(), self.walking_m) < (other.score(), other.walking_m)
     }
 }
 
-pub fn multiple_transfers(lines: &[Line], start: (f64, f64), end: (f64, f64)) -> Option<Vec<Leg>> {
-    use std::collections::{HashMap, HashSet, VecDeque};
+fn gap(a: Coordinates, b: Coordinates) -> f64 {
+    crate::distance(a.0, a.1, b.0, b.1)
+}
+
+pub fn itineraries(
+    lines: &[Line],
+    start: Coordinates,
+    end: Coordinates,
+    geometry: bool,
+    walk: impl Fn(Coordinates, Coordinates, f64) -> Option<RoadRoute>,
+) -> Vec<Itinerary> {
+    use std::collections::{BTreeMap, HashMap};
+    const MAX_RIDES: usize = 4;
+    const MAX_ENDPOINT_WALK_M: f64 = 1600.0;
+    const MAX_TRANSFER_WALK_M: f64 = 400.0;
+    let mut cache = HashMap::new();
+    let mut walks = Vec::new();
+    let mut walking = |from: Coordinates, to: Coordinates, limit: f64| {
+        let key = (
+            from.0.to_bits(),
+            from.1.to_bits(),
+            to.0.to_bits(),
+            to.1.to_bits(),
+            limit.to_bits(),
+        );
+        *cache.entry(key).or_insert_with(|| {
+            let route = if from == to {
+                RoadRoute {
+                    meters: 0.0,
+                    points: vec![from],
+                    directions: Vec::new(),
+                }
+            } else {
+                walk(from, to, limit)?
+            };
+            let a = gap(from, *route.points.first()?);
+            let b = gap(*route.points.last()?, to);
+            let cost = route.meters + a + b;
+            let id = walks.len();
+            walks.push((from, to, route, a, b));
+            Some((id, cost))
+        })
+    };
     let mut by_name = HashMap::<_, Vec<_>>::new();
-    let mut queue = VecDeque::new();
-    let mut seen = HashSet::new();
+    let mut frontier = BTreeMap::new();
     for (l, line) in lines.iter().enumerate() {
         for (i, stop) in line
             .stops
@@ -52,118 +124,143 @@ pub fn multiple_transfers(lines: &[Line], start: (f64, f64), end: (f64, f64)) ->
             .filter(|(_, s)| !s.name.is_empty())
         {
             by_name.entry(stop.name.as_str()).or_default().push((l, i));
-            if crate::distance(start.0, start.1, stop.lat, stop.lon) <= MAX_ENDPOINT_METERS {
-                queue.push_back((l, i, Vec::new()));
-                seen.insert((l, i));
+            if i + 1 < line.stops.len()
+                && gap(start, stop.point()) <= MAX_ENDPOINT_METERS
+                && let Some((id, cost)) = walking(start, stop.point(), MAX_ENDPOINT_WALK_M)
+            {
+                frontier.insert(
+                    (l, i),
+                    Path {
+                        walks: vec![id],
+                        walking_m: cost,
+                        ..Path::default()
+                    },
+                );
             }
         }
     }
-    while let Some((l, board, legs)) = queue.pop_front() {
-        let line = &lines[l];
-        for (exit, stop) in line
-            .stops
-            .iter()
-            .enumerate()
-            .skip(board + 1)
-            .filter(|(_, s)| !s.name.is_empty())
+    let mut winners: Vec<Path> = Vec::new();
+    for count in 1..=MAX_RIDES {
+        let mut next = BTreeMap::<_, Path>::new();
+        let mut best: Option<Path> = None;
+        for ((l, board), path) in frontier {
+            if winners
+                .last()
+                .is_some_and(|p| path.walking_m >= p.walking_m)
+            {
+                continue;
+            }
+            let line = &lines[l];
+            for (exit, stop) in line
+                .stops
+                .iter()
+                .enumerate()
+                .skip(board + 1)
+                .filter(|(_, s)| !s.name.is_empty())
+            {
+                let extend = |id, cost: f64| {
+                    let mut candidate = path.clone();
+                    candidate.walks.push(id);
+                    candidate.rides.push((l, board, exit));
+                    candidate.stops += exit - board;
+                    candidate.walking_m += cost;
+                    candidate
+                };
+                if gap(end, stop.point()) <= MAX_ENDPOINT_METERS
+                    && let Some((id, cost)) = walking(stop.point(), end, MAX_ENDPOINT_WALK_M)
+                {
+                    let candidate = extend(id, cost);
+                    if best
+                        .as_ref()
+                        .is_none_or(|other| candidate.better_than(other))
+                    {
+                        best = Some(candidate);
+                    }
+                }
+                if count == MAX_RIDES {
+                    continue;
+                }
+                for &(other, index) in &by_name[stop.name.as_str()] {
+                    let target = &lines[other].stops[index];
+                    if lines[other].reference == line.reference
+                        || index + 1 == lines[other].stops.len()
+                        || gap(stop.point(), target.point()) > MAX_TRANSFER_METERS
+                    {
+                        continue;
+                    }
+                    if let Some((id, cost)) =
+                        walking(stop.point(), target.point(), MAX_TRANSFER_WALK_M)
+                    {
+                        let candidate = extend(id, cost);
+                        let slot = next
+                            .entry((other, index))
+                            .or_insert_with(|| candidate.clone());
+                        if candidate.better_than(slot) {
+                            *slot = candidate;
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(path) = best
+            && winners.last().is_none_or(|p| path.walking_m < p.walking_m)
         {
-            if crate::distance(end.0, end.1, stop.lat, stop.lon) <= MAX_ENDPOINT_METERS {
-                let mut legs = legs;
-                legs.push((l, board, exit));
-                let mut result = Vec::new();
-                let mut previous = None;
-                for (id, board, exit) in legs {
-                    let line = &lines[id];
-                    result.push(leg(line, board, exit, previous));
-                    previous = Some(&line.stops[exit]);
-                }
-                return Some(result);
-            }
-            for &(next, index) in &by_name[stop.name.as_str()] {
-                let target = &lines[next].stops[index];
-                if next != l
-                    && crate::distance(stop.lat, stop.lon, target.lat, target.lon)
-                        <= MAX_TRANSFER_METERS
-                    && seen.insert((next, index))
-                {
-                    let mut path = legs.clone();
-                    path.push((l, board, exit));
-                    queue.push_back((next, index, path));
-                }
-            }
+            winners.push(path);
         }
-    }
-    None
-}
-
-pub fn one_transfer(lines: &[Line], start: (f64, f64), end: (f64, f64)) -> Option<Vec<Leg>> {
-    let mut arrivals = std::collections::HashMap::<_, Vec<_>>::new();
-    let near = |stop: &Stop, target: (f64, f64)| {
-        let d = crate::distance(target.0, target.1, stop.lat, stop.lon);
-        (d <= MAX_ENDPOINT_METERS && !stop.name.is_empty()).then_some(d)
-    };
-    for (line_id, line) in lines.iter().enumerate() {
-        let mut board: Option<(f64, usize)> = None;
-        for (i, stop) in line.stops.iter().enumerate() {
-            if let Some((distance, j)) = board
-                && !stop.name.is_empty()
-            {
-                arrivals
-                    .entry(stop.name.as_str())
-                    .or_default()
-                    .push((distance, line_id, j, i));
-            }
-            if let Some(d) = near(stop, start)
-                && board.is_none_or(|(old, _)| d < old)
-            {
-                board = Some((d, i));
-            }
+        if next.is_empty() {
+            break;
         }
+        frontier = next;
     }
-    type Candidate = ((f64, usize), usize, usize, usize, usize, usize, usize);
-    let mut best: Option<Candidate> = None;
-    for (line_id, line) in lines.iter().enumerate() {
-        let mut exit: Option<(f64, usize)> = None;
-        for (i, stop) in line.stops.iter().enumerate().rev() {
-            if let Some((distance, j)) = exit
-                && !stop.name.is_empty()
-            {
-                for &(approach, first, board, transfer) in
-                    arrivals.get(stop.name.as_str()).into_iter().flatten()
-                {
-                    if first == line_id {
-                        continue;
-                    }
-                    let previous = &lines[first].stops[transfer];
-                    let gap = crate::distance(previous.lat, previous.lon, stop.lat, stop.lon);
-                    if gap > MAX_TRANSFER_METERS {
-                        continue;
-                    }
-                    let score = (approach + distance + gap, transfer - board + j - i);
-                    if best.is_none_or(|(old, ..)| score < old) {
-                        best = Some((score, first, board, transfer, line_id, i, j));
-                    }
+    winners
+        .into_iter()
+        .map(|path| {
+            let mut legs = Vec::new();
+            for (i, id) in path.walks.into_iter().enumerate() {
+                let (from, to, route, start_snap_m, end_snap_m) = &walks[id];
+                if from != to {
+                    legs.push(Leg::Walk {
+                        from: *from,
+                        to: *to,
+                        distance_m: route.meters,
+                        start_snap_m: *start_snap_m,
+                        end_snap_m: *end_snap_m,
+                        maneuvers: route.directions.clone(),
+                        geometry: geometry.then(|| route.points.clone()),
+                    });
+                }
+                if let Some(&(l, board, exit)) = path.rides.get(i) {
+                    let line = &lines[l];
+                    legs.push(Leg::Ride {
+                        line: line.reference.clone(),
+                        direction: line.stops.last().unwrap().name.clone(),
+                        board: line.stops[board].name.clone(),
+                        alight: line.stops[exit].name.clone(),
+                        from: line.stops[board].point(),
+                        to: line.stops[exit].point(),
+                        stop_count: exit - board,
+                    });
                 }
             }
-            if let Some(d) = near(stop, end)
-                && exit.is_none_or(|(old, _)| d < old)
-            {
-                exit = Some((d, i));
+            Itinerary {
+                legs,
+                walking_distance_m: path.walking_m,
+                transfers: path.rides.len() - 1,
             }
-        }
-    }
-    let (_, first, board, transfer, second, change, exit) = best?;
-    let (a, b) = (&lines[first], &lines[second]);
-    Some(vec![
-        leg(a, board, transfer, None),
-        leg(b, change, exit, Some(&a.stops[transfer])),
-    ])
+        })
+        .collect()
 }
 
 struct Stop {
     name: String,
     lat: f64,
     lon: f64,
+}
+
+impl Stop {
+    fn point(&self) -> Coordinates {
+        (self.lat, self.lon)
+    }
 }
 
 pub fn read_lines(section: &[u8], lines: &mut Vec<Line>) -> Result<()> {
@@ -231,34 +328,6 @@ pub fn read_lines(section: &[u8], lines: &mut Vec<Line>) -> Result<()> {
     Ok(())
 }
 
-pub fn direct(lines: &[Line], start: (f64, f64), end: (f64, f64)) -> Option<Vec<Leg>> {
-    let mut best: Option<(f64, &Line, usize, usize)> = None;
-    for line in lines {
-        let mut board: Option<(f64, usize)> = None;
-        for (i, stop) in line.stops.iter().enumerate() {
-            let exit = crate::distance(end.0, end.1, stop.lat, stop.lon);
-            if let Some((approach, j)) = board
-                && exit <= MAX_ENDPOINT_METERS
-                && !stop.name.is_empty()
-            {
-                let score = approach + exit;
-                if best.is_none_or(|(old, _, _, _)| score < old) {
-                    best = Some((score, line, j, i));
-                }
-            }
-            let approach = crate::distance(start.0, start.1, stop.lat, stop.lon);
-            if approach <= MAX_ENDPOINT_METERS
-                && !stop.name.is_empty()
-                && board.is_none_or(|(old, _)| approach < old)
-            {
-                board = Some((approach, i));
-            }
-        }
-    }
-    let (_, line, j, i) = best?;
-    Some(vec![leg(line, j, i, None)])
-}
-
 impl Coverage {
     pub fn read(&mut self, section: &[u8]) -> Result<()> {
         for field in fields(section) {
@@ -305,36 +374,24 @@ mod tests {
             })
             .collect();
         let (start, end) = ((53.0, 9.0), (53.0, 9.3));
-        assert!(direct(&lines, start, end).is_none());
-        assert!(one_transfer(&lines, start, end).is_none());
-        let route = multiple_transfers(&lines, start, end).unwrap();
-        assert_eq!(route.len(), 3);
-        assert!(multiple_transfers(&lines, end, start).is_none());
-    }
-
-    #[test]
-    fn changes_at_a_shared_stop_in_travel_order() {
-        let stop = |name: &str, lon| Stop {
-            name: name.into(),
-            lat: 53.0,
-            lon,
-        };
-        let mut lines = [
-            Line {
-                reference: "A".into(),
-                stops: vec![stop("Start", 9.0), stop("Change", 9.1)],
-            },
-            Line {
-                reference: "B".into(),
-                stops: vec![stop("Change", 9.101), stop("End", 9.2)],
-            },
-        ];
-        let route = one_transfer(&lines, (53.0, 9.0), (53.0, 9.2)).unwrap();
-        assert_eq!(route[1].line, "B");
-        assert_eq!(route[1].transfer_gap_m.unwrap().round(), 67.0);
-        assert!(one_transfer(&lines, (53.0, 9.2), (53.0, 9.0)).is_none());
-        lines[1].stops[0].lon = 9.103;
-        assert!(one_transfer(&lines, (53.0, 9.0), (53.0, 9.2)).is_none());
+        let walk = |_, _, _| None;
+        let routes = itineraries(&lines, start, end, false, walk);
+        assert_eq!(routes[0].transfers, 2);
+        assert_eq!(routes[0].legs.len(), 3);
+        assert!(itineraries(&lines, end, start, false, walk).is_empty());
+        assert!(itineraries(&lines, (53.0, 9.001), end, false, walk).is_empty());
+        let mut lines = lines;
+        lines[1].stops[0].lon += 0.001;
+        assert!(itineraries(&lines, start, end, false, walk).is_empty());
+        let routes = itineraries(&lines, start, end, false, |a, b, _| {
+            Some(RoadRoute {
+                meters: gap(a, b),
+                points: vec![a, b],
+                directions: Vec::new(),
+            })
+        });
+        assert_eq!(routes[0].transfers, 2);
+        assert!(matches!(routes[0].legs[1], Leg::Walk { distance_m, .. } if distance_m > 60.0));
     }
 
     #[test]

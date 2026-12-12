@@ -119,6 +119,9 @@ pub struct Graphs {
 }
 
 impl Graphs {
+    pub fn index_walk_vertices(&mut self) {
+        self.foot.index_walk_vertices();
+    }
     pub fn get(&self, profile: Profile) -> Option<&Graph> {
         Some(match profile {
             Profile::Car => &self.car,
@@ -176,6 +179,7 @@ fn allows_car(highway: &str, access: [Option<&str>; 4]) -> bool {
 #[derive(Default)]
 pub struct Graph {
     edges: HashMap<Point, Vec<Edge>>,
+    walk_vertices: Vec<Point>,
 }
 
 struct Edge {
@@ -189,7 +193,7 @@ struct RoadLabel {
     reference: Option<Arc<str>>,
 }
 
-#[derive(Debug, PartialEq, serde::Serialize, schemars::JsonSchema)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Action {
     Start,
@@ -200,7 +204,7 @@ pub enum Action {
     Arrive,
 }
 
-#[derive(serde::Serialize, schemars::JsonSchema)]
+#[derive(Clone, serde::Serialize, schemars::JsonSchema)]
 pub struct Maneuver {
     pub action: Action,
     pub distance_from_previous_step_m: f64,
@@ -219,6 +223,7 @@ impl Maneuver {
     }
 }
 
+#[derive(Clone)]
 pub struct RoadRoute {
     pub meters: f64,
     pub points: Vec<Coordinates>,
@@ -226,6 +231,40 @@ pub struct RoadRoute {
 }
 
 impl Graph {
+    pub fn index_walk_vertices(&mut self) {
+        self.walk_vertices = self.edges.keys().copied().collect();
+        self.walk_vertices.sort_unstable();
+    }
+
+    pub fn walk(&self, from: Coordinates, to: Coordinates, limit: f64) -> Option<RoadRoute> {
+        const SNAP_RADIUS_M: f64 = 100.0;
+        let snap = |target: Coordinates| {
+            let angular = (SNAP_RADIUS_M / crate::EARTH_RADIUS_M).to_degrees();
+            let latitude = (target.0.abs() + angular).min(90.0);
+            let span = (angular / latitude.to_radians().cos()).min(180.0);
+            let bounds = (target.1 - span, target.1 + span);
+            let candidates = if bounds.0 < -180.0 || bounds.1 > 180.0 {
+                &self.walk_vertices[..]
+            } else {
+                let first = self
+                    .walk_vertices
+                    .partition_point(|&p| coords(p).1 < bounds.0);
+                let last = self
+                    .walk_vertices
+                    .partition_point(|&p| coords(p).1 <= bounds.1);
+                &self.walk_vertices[first..last]
+            };
+            candidates
+                .iter()
+                .copied()
+                .map(|p| (meters(coords(p), target), p))
+                .filter(|(d, _)| *d <= SNAP_RADIUS_M)
+                .min_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)))
+                .map(|(_, p)| p)
+        };
+        self.route_between(snap(from)?, snap(to)?, (limit * 1000.0) as u64)
+    }
+
     pub fn route(&self, start: Coordinates, end: Coordinates) -> Option<RoadRoute> {
         fn nearest(points: impl Iterator<Item = Point>, target: (f64, f64)) -> Option<Point> {
             points
@@ -236,7 +275,11 @@ impl Graph {
         }
         let start = nearest(self.edges.keys().copied(), start)?;
         let end = nearest(self.edges.values().flatten().map(|edge| edge.to), end)?;
-        let (cost, path) = self.shortest(start, end)?;
+        self.route_between(start, end, u64::MAX)
+    }
+
+    fn route_between(&self, start: Point, end: Point, limit_mm: u64) -> Option<RoadRoute> {
+        let (cost, path) = self.shortest(start, end, limit_mm)?;
         let points: Vec<_> = std::iter::once(coords(start))
             .chain(path.iter().map(|edge| coords(edge.to)))
             .collect();
@@ -249,7 +292,7 @@ impl Graph {
         })
     }
 
-    fn shortest(&self, start: Point, end: Point) -> Option<(u64, Vec<&Edge>)> {
+    fn shortest(&self, start: Point, end: Point, limit_mm: u64) -> Option<(u64, Vec<&Edge>)> {
         use std::{cmp::Reverse, collections::BinaryHeap};
         let mut queue = BinaryHeap::from([Reverse((0, start))]);
         let mut visited = HashMap::from([(start, (0, None))]);
@@ -270,7 +313,9 @@ impl Graph {
             for edge in self.edges.get(&p).into_iter().flatten() {
                 let next = edge.to;
                 let candidate = cost + (meters(coords(p), coords(next)) * 1000.0).round() as u64;
-                if visited.get(&next).is_none_or(|&(old, _)| candidate < old) {
+                if candidate <= limit_mm
+                    && visited.get(&next).is_none_or(|&(old, _)| candidate < old)
+                {
                     visited.insert(next, (candidate, Some((p, edge))));
                     queue.push(Reverse((candidate, next)));
                 }
