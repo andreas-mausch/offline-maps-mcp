@@ -81,7 +81,11 @@ struct Article {
 #[derive(serde::Serialize, schemars::JsonSchema)]
 struct AddressHit {
     label: String,
-    city: String,
+    /// Street name as stored in the OBF index, including any qualifiers.
+    street: String,
+    house_number: String,
+    /// Parent group in the OBF address index, not necessarily the postal locality.
+    obf_address_group: String,
     postcode: String,
     lat: f64,
     lon: f64,
@@ -90,8 +94,10 @@ struct AddressHit {
 impl From<&address::Address> for AddressHit {
     fn from(a: &address::Address) -> Self {
         Self {
-            label: a.label.clone(),
-            city: a.city.to_string(),
+            label: a.label(),
+            street: a.street.to_string(),
+            house_number: a.house_number.clone(),
+            obf_address_group: a.obf_address_group.to_string(),
             postcode: a.postcode.clone(),
             lat: a.lat,
             lon: a.lon,
@@ -308,7 +314,12 @@ impl MapServer {
         let weight = addresses.capacity() * size_of::<address::Address>()
             + addresses
                 .iter()
-                .map(|a| a.label.capacity() + a.postcode.capacity() + a.city.len())
+                .map(|a| {
+                    a.street.len()
+                        + a.house_number.capacity()
+                        + a.postcode.capacity()
+                        + a.obf_address_group.len()
+                })
                 .sum::<usize>();
         let block = std::sync::Arc::new(MapBlock::Address(addresses));
         self.poi_cache.insert(key, block.clone(), weight);
@@ -530,7 +541,7 @@ impl MapServer {
                         hits.extend(
                             addresses
                                 .iter()
-                                .filter(|a| a.label.to_lowercase().contains(&needle))
+                                .filter(|a| a.label().to_lowercase().contains(&needle))
                                 .take(30 - hits.len())
                                 .map(AddressHit::from),
                         );

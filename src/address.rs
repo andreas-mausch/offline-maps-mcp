@@ -66,11 +66,18 @@ trait ReadSeek: Read + Seek {}
 impl<T: Read + Seek> ReadSeek for T {}
 
 pub struct Address {
-    pub label: String,
-    pub city: Arc<str>,
+    pub street: Arc<str>,
+    pub house_number: String,
+    pub obf_address_group: Arc<str>,
     pub postcode: String,
     pub lat: f64,
     pub lon: f64,
+}
+
+impl Address {
+    pub fn label(&self) -> String {
+        format!("{} {}", self.street, self.house_number)
+    }
 }
 
 pub fn find_streets(
@@ -325,6 +332,7 @@ fn read_street(
             _ => {}
         }
     }
+    let street: Arc<str> = street.into();
     for field in fields(bytes) {
         let (field::STREET_BUILDING, Value::Bytes(building)) = field? else {
             continue;
@@ -345,8 +353,9 @@ fn read_street(
         {
             let scale = f64::from(1 << ADDRESS_COORDINATE_BITS);
             result.push(Address {
-                label: format!("{street} {number}"),
-                city: city.clone(),
+                street: street.clone(),
+                house_number: number.into(),
+                obf_address_group: city.clone(),
                 postcode: postcode.into(),
                 lon: bx as f64 / scale * 360.0 - 180.0,
                 lat: (std::f64::consts::PI * (1.0 - 2.0 * by as f64 / scale))

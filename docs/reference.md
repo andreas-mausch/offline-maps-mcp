@@ -91,6 +91,11 @@ Wikipedia scans bypass the cache so they do not evict local tiles.
 - `search_addresses`, `search_pois`, and `nearby_pois`: `hits` is an
   array, empty when there are no matches. Nearby hits include `distance_m`.
 - `reverse_geocode`: `hit` is an address with `distance_m`, or `null`.
+
+Address hits expose `street` (the original OBF street name, including any
+qualifier), `house_number`, and `postcode`. `label` combines the street and
+house number for display. `obf_address_group` replaces `city`: it identifies
+the parent group in the OBF address index, not the postal locality.
 - `search_wiki`: `hit` contains `name`, `language`, and `html`, or is `null`.
 - `route`: see the road, transit, and no-route results below.
 

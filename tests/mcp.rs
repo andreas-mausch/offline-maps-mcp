@@ -260,6 +260,12 @@ fn hamburg_michel_address() {
         &format!(r#"{{"lat":{lat},"lon":{lon},"radius_m":10}}"#),
     );
     assert_eq!(reverse["hit"]["label"], "Englische Planke 1");
+    assert_eq!(reverse["hit"]["street"], "Englische Planke");
+    assert_eq!(reverse["hit"]["house_number"], "1");
+    assert_eq!(
+        reverse["hit"]["obf_address_group"],
+        hit["obf_address_group"]
+    );
     assert!(reverse["hit"]["distance_m"].as_f64().unwrap() < 1.0);
     let missing = call(
         path.as_ref(),
