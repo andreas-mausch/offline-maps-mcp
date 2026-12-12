@@ -7,6 +7,8 @@
   Return boarding stops, line directions, transfers, and exit stops.
   Do not require GTFS or infer service times from route topology.
 - Extend end-to-end tests and document fully offline operation.
+- Add optional local GTFS import for timetable-aware public transport
+  routing. Keep OBF-only routing available without a timetable.
 
 ## Done
 
