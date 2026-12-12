@@ -1,6 +1,7 @@
 use crate::poi::{Value, fields, fields_with_fixed_offset, signed};
 use anyhow::{Result, ensure};
 use std::collections::HashMap;
+use std::sync::Arc;
 
 type Rules<'a> = HashMap<u64, (&'a str, &'a str)>;
 
@@ -18,6 +19,9 @@ mod field {
     pub const BOX_CHILD: u64 = 7;
     pub const BLOCK_ROAD: u64 = 6;
     pub const BLOCK_RESTRICTION: u64 = 7;
+    pub const BLOCK_STRING_TABLE: u64 = 8;
+    pub const STRING_TABLE_ENTRY: u64 = 1;
+    pub const ROAD_STRING_NAMES: u64 = 14;
     pub const ROAD_POINTS: u64 = 1;
     pub const ROAD_TYPES: u64 = 7;
     pub const RESTRICTION_TYPE: u64 = 1;
@@ -171,11 +175,22 @@ fn allows_car(highway: &str, access: [Option<&str>; 4]) -> bool {
 
 #[derive(Default)]
 pub struct Graph {
-    edges: HashMap<Point, Vec<Point>>,
+    edges: HashMap<Point, Vec<Edge>>,
+}
+
+struct Edge {
+    to: Point,
+    name: Option<Arc<str>>,
+}
+
+pub struct RoadRoute {
+    pub meters: f64,
+    pub points: Vec<Coordinates>,
+    pub directions: Vec<String>,
 }
 
 impl Graph {
-    pub fn route(&self, start: Coordinates, end: Coordinates) -> Option<(f64, Vec<Coordinates>)> {
+    pub fn route(&self, start: Coordinates, end: Coordinates) -> Option<RoadRoute> {
         fn nearest(points: impl Iterator<Item = Point>, target: (f64, f64)) -> Option<Point> {
             points
                 .map(|p| (meters(coords(p), target), p))
@@ -184,48 +199,66 @@ impl Graph {
                 .map(|(_, p)| p)
         }
         let start = nearest(self.edges.keys().copied(), start)?;
-        let end = nearest(self.edges.values().flatten().copied(), end)?;
+        let end = nearest(self.edges.values().flatten().map(|edge| edge.to), end)?;
         let (cost, path) = self.shortest(start, end)?;
-        Some((cost as f64 / 1000.0, path.into_iter().map(coords).collect()))
+        let points: Vec<_> = std::iter::once(coords(start))
+            .chain(path.iter().map(|edge| coords(edge.to)))
+            .collect();
+        let names: Vec<_> = path.iter().map(|edge| edge.name.as_deref()).collect();
+        let directions = directions(&points, &names);
+        Some(RoadRoute {
+            meters: cost as f64 / 1000.0,
+            points,
+            directions,
+        })
     }
 
-    fn shortest(&self, start: Point, end: Point) -> Option<(u64, Vec<Point>)> {
+    fn shortest(&self, start: Point, end: Point) -> Option<(u64, Vec<&Edge>)> {
         use std::{cmp::Reverse, collections::BinaryHeap};
         let mut queue = BinaryHeap::from([Reverse((0, start))]);
-        let mut visited = HashMap::from([(start, (0, start))]);
+        let mut visited = HashMap::from([(start, (0, None))]);
         while let Some(Reverse((cost, p))) = queue.pop() {
             if visited[&p].0 != cost {
                 continue;
             }
             if p == end {
-                let mut path = vec![p];
-                while *path.last()? != start {
-                    path.push(visited[path.last()?].1);
+                let mut path = Vec::new();
+                let mut current = p;
+                while let Some((previous, edge)) = visited[&current].1 {
+                    path.push(edge);
+                    current = previous;
                 }
                 path.reverse();
                 return Some((cost, path));
             }
-            for &next in self.edges.get(&p).into_iter().flatten() {
+            for edge in self.edges.get(&p).into_iter().flatten() {
+                let next = edge.to;
                 let candidate = cost + (meters(coords(p), coords(next)) * 1000.0).round() as u64;
                 if visited.get(&next).is_none_or(|&(old, _)| candidate < old) {
-                    visited.insert(next, (candidate, p));
+                    visited.insert(next, (candidate, Some((p, edge))));
                     queue.push(Reverse((candidate, next)));
                 }
             }
         }
         None
     }
-    fn add(&mut self, points: &[Point], oneway: &str, roundabout: bool) {
+    fn add(&mut self, points: &[Point], oneway: &str, roundabout: bool, name: Option<&Arc<str>>) {
         for pair in points.windows(2) {
             let (a, b) = (pair[0], pair[1]);
             if a == b {
                 continue;
             }
             if oneway != "-1" {
-                self.edges.entry(a).or_default().push(b);
+                self.edges.entry(a).or_default().push(Edge {
+                    to: b,
+                    name: name.cloned(),
+                });
             }
             if !matches!(oneway, "yes" | "1" | "true") && !(oneway.is_empty() && roundabout) {
-                self.edges.entry(b).or_default().push(a);
+                self.edges.entry(b).or_default().push(Edge {
+                    to: a,
+                    name: name.cloned(),
+                });
             }
         }
     }
@@ -242,6 +275,60 @@ fn coords((x, y): Point) -> (f64, f64) {
 
 fn meters(a: (f64, f64), b: (f64, f64)) -> f64 {
     crate::distance(a.0, a.1, b.0, b.1)
+}
+
+fn directions(points: &[Coordinates], names: &[Option<&str>]) -> Vec<String> {
+    const STRAIGHT_THRESHOLD_DEG: f64 = 30.0;
+    const U_TURN_THRESHOLD_DEG: f64 = 150.0;
+    fn bearing((lat, lon): Coordinates, (next_lat, next_lon): Coordinates) -> f64 {
+        let (lat, next_lat) = (lat.to_radians(), next_lat.to_radians());
+        let delta = (next_lon - lon).to_radians();
+        (delta.sin() * next_lat.cos())
+            .atan2(lat.cos() * next_lat.sin() - lat.sin() * next_lat.cos() * delta.cos())
+            .to_degrees()
+    }
+    fn distance_label(m: f64) -> String {
+        const METRES_PER_KILOMETRE: f64 = 1000.0;
+        if m >= METRES_PER_KILOMETRE {
+            format!("{:.1} km", m / METRES_PER_KILOMETRE)
+        } else {
+            format!("{m:.0} m")
+        }
+    }
+    let Some(first) = names.first() else {
+        return vec!["Start and destination snap to the same point.".into()];
+    };
+    let label = |name: Option<&str>| name.map_or_else(|| "an unnamed way".into(), str::to_owned);
+    let mut steps = vec![format!("Start on {}.", label(*first))];
+    let mut leg = 0.0;
+    for (i, pair) in points.windows(2).enumerate() {
+        if i > 0 && names[i] != names[i - 1] {
+            let incoming = bearing(pair[0], points[i - 1]) + 180.0;
+            let outgoing = bearing(pair[0], pair[1]);
+            let angle = (outgoing - incoming + 180.0).rem_euclid(360.0) - 180.0;
+            let action = if angle.abs() >= U_TURN_THRESHOLD_DEG {
+                "make a U-turn onto"
+            } else if angle < -STRAIGHT_THRESHOLD_DEG {
+                "turn left onto"
+            } else if angle > STRAIGHT_THRESHOLD_DEG {
+                "turn right onto"
+            } else {
+                "continue onto"
+            };
+            steps.push(format!(
+                "After {}, {action} {}.",
+                distance_label(leg),
+                label(names[i])
+            ));
+            leg = 0.0;
+        }
+        leg += meters(pair[0], pair[1]);
+    }
+    steps.push(format!(
+        "After {}, reach the mapped endpoint.",
+        distance_label(leg)
+    ));
+    steps
 }
 
 fn tree(
@@ -279,6 +366,16 @@ fn tree(
         let block = data
             .get(..size)
             .ok_or_else(|| anyhow::anyhow!("truncated routing block"))?;
+        let mut strings = Vec::<Arc<str>>::new();
+        for field in fields(block) {
+            if let (field::BLOCK_STRING_TABLE, Value::Bytes(table)) = field? {
+                for entry in fields(table) {
+                    if let (field::STRING_TABLE_ENTRY, Value::Bytes(text)) = entry? {
+                        strings.push(Arc::from(std::str::from_utf8(text)?));
+                    }
+                }
+            }
+        }
         for field in fields(block) {
             if let (field::BLOCK_ROAD, Value::Bytes(road)) = field? {
                 let mut geometry = Vec::new();
@@ -287,8 +384,21 @@ fn tree(
                 let (mut bicycle, mut foot, mut bike_oneway) = (None, None, None);
                 let mut oneway = "";
                 let mut roundabout = false;
+                let (mut name, mut reference) = (None, None);
                 for field in fields(road) {
                     match field? {
+                        (field::ROAD_STRING_NAMES, Value::Bytes(mut names)) => {
+                            while !names.is_empty() {
+                                let id = crate::obf::varint(&mut names)?;
+                                let index = usize::try_from(crate::obf::varint(&mut names)?)?;
+                                let text = strings.get(index).filter(|s| !s.is_empty());
+                                match rules.get(&id).map(|rule| rule.0) {
+                                    Some("name") => name = text,
+                                    Some("ref") => reference = text,
+                                    _ => {}
+                                }
+                            }
+                        }
                         (field::ROAD_POINTS, Value::Bytes(points)) => {
                             decode_points(
                                 points,
@@ -318,21 +428,26 @@ fn tree(
                     }
                 }
                 if !highway.is_empty() && !geometry.is_empty() {
+                    let name = name.or(reference);
                     roads += 1;
                     if allows_car(highway, access) {
                         graph.car.add(
                             &geometry,
                             oneway,
                             roundabout || matches!(highway, "motorway" | "motorway_link"),
+                            name,
                         );
                     }
                     if allows_active(highway, &[access[0], access[1], bicycle], true) {
-                        graph
-                            .bicycle
-                            .add(&geometry, bike_oneway.unwrap_or(oneway), roundabout);
+                        graph.bicycle.add(
+                            &geometry,
+                            bike_oneway.unwrap_or(oneway),
+                            roundabout,
+                            name,
+                        );
                     }
                     if allows_active(highway, &[access[0], foot], false) {
-                        graph.foot.add(&geometry, "no", false);
+                        graph.foot.add(&geometry, "no", false, name);
                     }
                 }
             }
@@ -370,6 +485,35 @@ fn decode_points(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn directions_accumulate_distance_and_describe_name_changes() {
+        let points = [
+            (0., 0.),
+            (0.016, 0.),
+            (0.0324, 0.),
+            (0.0324, 0.001),
+            (0.0334, 0.001),
+        ];
+        let steps = directions(
+            &points,
+            &[
+                Some("First Street"),
+                Some("First Street"),
+                Some("Second Street"),
+                None,
+            ],
+        );
+        assert_eq!(
+            steps,
+            [
+                "Start on First Street.",
+                "After 3.6 km, turn right onto Second Street.",
+                "After 111 m, turn left onto an unnamed way.",
+                "After 111 m, reach the mapped endpoint.",
+            ]
+        );
+    }
 
     #[test]
     fn counts_complete_turn_restrictions_and_rejects_missing_fields() {
@@ -412,14 +556,20 @@ mod tests {
             ("", false, true, true),
         ] {
             let mut graph = Graph::default();
-            graph.add(&[a, a, b], tag, roundabout);
+            graph.add(&[a, a, b], tag, roundabout, None);
             assert_eq!(
-                graph.edges.get(&a).map(Vec::as_slice),
-                forward.then_some(&[b][..])
+                graph
+                    .edges
+                    .get(&a)
+                    .map(|edges| edges.iter().map(|edge| edge.to).collect::<Vec<_>>()),
+                forward.then_some(vec![b])
             );
             assert_eq!(
-                graph.edges.get(&b).map(Vec::as_slice),
-                reverse.then_some(&[a][..])
+                graph
+                    .edges
+                    .get(&b)
+                    .map(|edges| edges.iter().map(|edge| edge.to).collect::<Vec<_>>()),
+                reverse.then_some(vec![a])
             );
         }
     }

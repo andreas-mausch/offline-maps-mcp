@@ -44,16 +44,25 @@ impl MapServer {
                 .or_else(|| transit::multiple_transfers(&self.lines, start, end))
                 .unwrap_or_else(|| "No transit connection found".into()));
         };
-        let Some((meters, points)) = graph.route(start, end) else {
+        let Some(route) = graph.route(start, end) else {
             return Ok("No connected route between vertices within 100 m of the endpoints".into());
         };
-        let geometry = points
+        let geometry = route
+            .points
             .into_iter()
             .map(|(lat, lon)| format!("{lat:.6}, {lon:.6}"))
             .collect::<Vec<_>>()
             .join("\n");
         Ok(format!(
-            "Experimental graph path: {meters:.1} m\n{geometry}"
+            "Experimental graph path: {:.1} m\n\nDirections (approximate):\n{}\n\nGeometry:\n{geometry}",
+            route.meters,
+            route
+                .directions
+                .iter()
+                .enumerate()
+                .map(|(i, step)| format!("{}. {step}", i + 1))
+                .collect::<Vec<_>>()
+                .join("\n")
         ))
     }
     #[tool(description = "Read offline Wikipedia article HTML by place name and language code")]

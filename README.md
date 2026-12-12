@@ -109,8 +109,13 @@ from the Michel towards a nearby road west of Hamburg City Hall:
 ```
 
 The optional `profile` is `car` (default), `bicycle`, or `foot`.
-These are basic static access profiles, not navigation. Conditional
-access and turn restrictions are not checked.
+The response includes numbered directions followed by the route geometry.
+Directions use street names (or road references) from the OBF and show
+the distance along the route since the previous instruction. Turn cues
+are estimated from the path angle where the street label changes. They
+can miss turns on same-named or unnamed roads and do not count roundabout
+exits. Conditional access and turn restrictions are not checked. Do not
+use these directions for navigation.
 
 Set `profile` to `transit` for public transport. The same endpoint
 parameters apply. It prefers a direct line, then one change, then

@@ -62,6 +62,8 @@ fn hamburg_route() {
         r#"{"start_lat":53.5484,"start_lon":9.9788,"end_lat":53.5500,"end_lon":9.9900}"#,
     );
     assert!(response.contains("Experimental graph path:"), "{response}");
+    assert!(response.contains("Directions (approximate):"), "{response}");
+    assert!(response.contains("Englische Planke"), "{response}");
     for profile in ["bicycle", "foot"] {
         let response = call(
             path.as_ref(),
