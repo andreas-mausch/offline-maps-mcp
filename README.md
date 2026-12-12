@@ -24,3 +24,10 @@ the Michel's mapped address. Pass the returned coordinates and a
 `radius_m` to `reverse_geocode` to find the nearest mapped building
 address. This does not interpolate house numbers or estimate addresses
 from road geometry.
+
+For offline articles, download and extract the [Hamburg wiki map](https://download.osmand.net/download.php?wiki=yes&file=Germany_hamburg_europe_2.wiki.obf.zip).
+Pass it as an additional server argument. Call `search_wiki` with
+`{"query":"Michaelis","language":"de"}` to read the article HTML
+stored in that map. The server does not fetch linked images or pages.
+Set `HAMBURG_WIKI_OBF` to the extracted file when running the ignored
+integration tests alongside `HAMBURG_OBF`.

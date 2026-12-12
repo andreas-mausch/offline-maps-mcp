@@ -13,6 +13,38 @@ struct MapServer {
 
 #[tool_router]
 impl MapServer {
+    #[tool(description = "Read offline Wikipedia article HTML by place name and language code")]
+    fn search_wiki(
+        &self,
+        rmcp::handler::server::wrapper::Parameters(q): rmcp::handler::server::wrapper::Parameters<
+            WikiQuery,
+        >,
+    ) -> Result<String, rmcp::ErrorData> {
+        let query = q.query.trim().to_lowercase();
+        if query.is_empty() || q.language.trim().is_empty() {
+            return Err(rmcp::ErrorData::invalid_params(
+                "Expected a place name and language",
+                None,
+            ));
+        }
+        let Some((poi, body)) = self
+            .pois
+            .iter()
+            .filter(|p| !p.articles.is_empty() && p.name.to_lowercase().contains(&query))
+            .filter_map(|p| {
+                p.articles
+                    .iter()
+                    .find(|(lang, _)| lang.eq_ignore_ascii_case(q.language.trim()))
+                    .map(|(_, body)| (p, body))
+            })
+            .min_by_key(|(p, _)| p.name.to_lowercase() != query)
+        else {
+            return Ok("No local article for this place and language".into());
+        };
+        let body =
+            wiki_body(body).map_err(|e| rmcp::ErrorData::internal_error(e.to_string(), None))?;
+        Ok(format!("{}\n\n{body}", poi.name))
+    }
     #[tool(description = "Search local building addresses by street and house number")]
     fn search_addresses(
         &self,
@@ -134,6 +166,40 @@ impl MapServer {
 #[derive(serde::Deserialize, rmcp::schemars::JsonSchema)]
 struct PoiQuery {
     query: String,
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+struct WikiQuery {
+    query: String,
+    language: String,
+}
+
+fn wiki_body(body: &str) -> anyhow::Result<String> {
+    use std::io::Read;
+    const MAX_ARTICLE_BYTES: usize = 2 * 1024 * 1024;
+    let Some(encoded) = body.strip_prefix(" gz ") else {
+        ensure!(
+            body.len() <= MAX_ARTICLE_BYTES,
+            "Wiki article exceeds size limit"
+        );
+        return Ok(body.into());
+    };
+    let bytes = encoded
+        .chars()
+        .map(|ch| {
+            let signed = i8::try_from(ch as i32 - 160).context("Invalid OsmAnd gzip character")?;
+            Ok(signed as u8)
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    let mut text = String::new();
+    flate2::read::GzDecoder::new(bytes.as_slice())
+        .take(MAX_ARTICLE_BYTES as u64 + 1)
+        .read_to_string(&mut text)?;
+    ensure!(
+        text.len() <= MAX_ARTICLE_BYTES,
+        "Wiki article exceeds size limit"
+    );
+    Ok(text)
 }
 
 #[derive(serde::Deserialize, schemars::JsonSchema)]

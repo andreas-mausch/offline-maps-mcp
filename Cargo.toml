@@ -5,6 +5,7 @@ edition = "2024"
 
 [dependencies]
 anyhow = "1"
+flate2 = "1"
 serde = { version = "1", features = ["derive"] }
 schemars = "1"
 rmcp = { version = "3.5.1", features = ["transport-io"] }

@@ -50,6 +50,7 @@ pub(crate) fn fields(mut bytes: &[u8]) -> impl Iterator<Item = Result<(u64, Valu
 
 #[derive(Debug)]
 pub struct Poi {
+    pub articles: Vec<(String, String)>,
     pub name: String,
     pub categories: Vec<(String, String)>,
     pub lat: f64,
@@ -118,6 +119,7 @@ fn tile_points(
                 let (mut dx, mut dy, mut name) = (None, None, "");
                 let mut types = Vec::new();
                 let mut text_keys = std::collections::VecDeque::new();
+                let mut articles = Vec::new();
                 for field in fields(point) {
                     match field? {
                         (2, Value::Number(n)) => dx = Some(signed(n)?),
@@ -135,9 +137,16 @@ fn tile_points(
                             text_keys
                                 .push_back(text_types.get(((id >> 1) & mask) as usize).copied());
                         }
-                        (15, Value::Bytes(s)) if text_keys.pop_front() == Some(Some("name")) => {
-                            name = std::str::from_utf8(s)?;
-                        }
+                        (15, Value::Bytes(s)) => match text_keys.pop_front().flatten() {
+                            Some("name") => name = std::str::from_utf8(s)?,
+                            Some(key) if key == "content" || key.starts_with("content:") => {
+                                articles.push((
+                                    key.strip_prefix("content:").unwrap_or("en").into(),
+                                    std::str::from_utf8(s)?.into(),
+                                ));
+                            }
+                            _ => {}
+                        },
                         _ => {}
                     }
                 }
@@ -153,6 +162,7 @@ fn tile_points(
                     );
                     result.push(Poi {
                         name: name.to_owned(),
+                        articles,
                         categories: types,
                         lon: x * 360.0 - 180.0,
                         lat: (std::f64::consts::PI * (1.0 - 2.0 * y))

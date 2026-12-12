@@ -88,3 +88,20 @@ fn hamburg_michel_address() {
     );
     assert!(reverse.contains("Englische Planke 1,"), "{reverse}");
 }
+
+#[test]
+#[ignore = "requires the local Hamburg wiki map"]
+fn hamburg_michel_wiki() {
+    let path = std::env::var_os("HAMBURG_WIKI_OBF")
+        .expect("set HAMBURG_WIKI_OBF to the extracted wiki map");
+    let response = call(
+        path.as_ref(),
+        "search_wiki",
+        r#"{"query":"Michaelis","language":"de"}"#,
+    );
+    assert!(
+        response.contains("Michaelis") && response.contains("<p"),
+        "{}",
+        response.chars().take(500).collect::<String>()
+    );
+}
