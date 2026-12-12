@@ -1,21 +1,53 @@
 use crate::poi::{Value, fields, fields_with_fixed_offset, signed};
 use anyhow::{Result, ensure};
+use std::collections::HashMap;
+
+type Rules<'a> = HashMap<u64, (&'a str, &'a str)>;
+
+fn read_rules(section: &[u8]) -> Result<Rules<'_>> {
+    let mut rules = HashMap::new();
+    let mut next_id = 1;
+    for field in fields(section) {
+        let (2, Value::Bytes(rule)) = field? else {
+            continue;
+        };
+        let (mut id, mut tag, mut value) = (next_id, "", "");
+        next_id += 1;
+        for field in fields(rule) {
+            match field? {
+                (3, Value::Bytes(s)) => tag = std::str::from_utf8(s)?,
+                (5, Value::Bytes(s)) => value = std::str::from_utf8(s)?,
+                (7, Value::Number(n)) => id = n,
+                _ => {}
+            }
+        }
+        rules.insert(id, (tag, value));
+    }
+    Ok(rules)
+}
 
 /// Count the encoded blocks in the routing section, excluding the separate HH index.
 pub fn inspect(section: &[u8]) -> Result<(usize, usize)> {
     let mut blocks = 0;
     let mut roads = 0;
+    let rules = read_rules(section)?;
     for field in fields(section) {
         match field? {
             (15, Value::Bytes(_)) => blocks += 1,
-            (3, Value::Bytes(root)) => roads += tree(section, root, (0, 0), 0)?,
+            (3, Value::Bytes(root)) => roads += tree(section, root, (0, 0), 0, &rules)?,
             _ => {}
         }
     }
     Ok((blocks, roads))
 }
 
-fn tree(section: &[u8], node: &[u8], origin: (i64, i64), depth: usize) -> Result<usize> {
+fn tree(
+    section: &[u8],
+    node: &[u8],
+    origin: (i64, i64),
+    depth: usize,
+    rules: &Rules<'_>,
+) -> Result<usize> {
     ensure!(depth < 64, "routing tree is too deep");
     let (mut x, mut y) = origin;
     let mut shift = None;
@@ -43,18 +75,31 @@ fn tree(section: &[u8], node: &[u8], origin: (i64, i64), depth: usize) -> Result
             .ok_or_else(|| anyhow::anyhow!("truncated routing block"))?;
         for field in fields(block) {
             if let (6, Value::Bytes(road)) = field? {
+                let mut has_geometry = false;
+                let mut is_highway = false;
                 for field in fields(road) {
-                    if let (1, Value::Bytes(points)) = field? {
-                        decode_points(points, (x >> 4, y >> 4), |_| {})?;
-                        roads += 1;
+                    match field? {
+                        (1, Value::Bytes(points)) => {
+                            decode_points(points, (x >> 4, y >> 4), |_| {})?;
+                            has_geometry |= !points.is_empty();
+                        }
+                        (7, Value::Bytes(mut types)) => {
+                            while !types.is_empty() {
+                                let id = crate::obf::varint(&mut types)?;
+                                is_highway |=
+                                    rules.get(&id).is_some_and(|&(tag, _)| tag == "highway");
+                            }
+                        }
+                        _ => {}
                     }
                 }
+                roads += usize::from(has_geometry && is_highway);
             }
         }
     }
     for field in fields_with_fixed_offset(node, Some(5)) {
         if let (7, Value::Bytes(child)) = field? {
-            roads += tree(section, child, (x, y), depth + 1)?;
+            roads += tree(section, child, (x, y), depth + 1, rules)?;
         }
     }
     Ok(roads)
