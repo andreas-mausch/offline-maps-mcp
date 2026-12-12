@@ -2,6 +2,7 @@ mod address;
 mod obf;
 mod poi;
 mod routing;
+mod search;
 mod transit;
 
 use anyhow::{Context, ensure};
@@ -12,6 +13,7 @@ struct MapServer {
     pois: Vec<poi::Poi>,
     addresses: Vec<address::Address>,
     address_latitudes: Vec<usize>,
+    address_names: search::TextIndex,
     graph: routing::Graphs,
     lines: Vec<transit::Line>,
 }
@@ -98,10 +100,10 @@ impl MapServer {
         if needle.is_empty() {
             return String::new();
         }
-        self.addresses
-            .iter()
-            .filter(|a| a.label.to_lowercase().contains(&needle))
+        self.address_names
+            .find(&needle)
             .take(30)
+            .map(|i| &self.addresses[i])
             .map(address::Address::display)
             .collect::<Vec<_>>()
             .join("\n")
@@ -356,11 +358,13 @@ async fn main() -> anyhow::Result<()> {
     );
     let mut address_latitudes: Vec<_> = (0..addresses.len()).collect();
     address_latitudes.sort_unstable_by(|&a, &b| addresses[a].lat.total_cmp(&addresses[b].lat));
+    let address_names = search::TextIndex::new(addresses.iter().map(|a| a.label.clone()));
     MapServer {
         inventory: inventory.join("\n"),
         pois,
         addresses,
         address_latitudes,
+        address_names,
         graph,
         lines,
     }
