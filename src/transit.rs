@@ -1,6 +1,9 @@
 use crate::poi::{Value, fields};
 use anyhow::Result;
 
+const MAX_ENDPOINT_METERS: f64 = 800.0;
+const MAX_TRANSFER_METERS: f64 = 150.0;
+
 #[derive(Default)]
 pub struct Coverage {
     pub routes: usize,
@@ -17,9 +20,8 @@ pub fn one_transfer(lines: &[Line], start: (f64, f64), end: (f64, f64)) -> Optio
     let mut arrivals = std::collections::HashMap::<_, Vec<_>>::new();
     let near = |stop: &Stop, target: (f64, f64)| {
         let d = crate::distance(target.0, target.1, stop.lat, stop.lon);
-        (d <= 800.0 && !stop.name.is_empty()).then_some(d)
+        (d <= MAX_ENDPOINT_METERS && !stop.name.is_empty()).then_some(d)
     };
-    const MAX_TRANSFER_METERS: f64 = 150.0;
     for (line_id, line) in lines.iter().enumerate() {
         let mut board: Option<(f64, usize)> = None;
         for (i, stop) in line.stops.iter().enumerate() {
@@ -166,7 +168,7 @@ pub fn direct(lines: &[Line], start: (f64, f64), end: (f64, f64)) -> Option<Stri
         for (i, stop) in line.stops.iter().enumerate() {
             let exit = crate::distance(end.0, end.1, stop.lat, stop.lon);
             if let Some((approach, j)) = board
-                && exit <= 800.0
+                && exit <= MAX_ENDPOINT_METERS
                 && !stop.name.is_empty()
             {
                 let score = approach + exit;
@@ -175,7 +177,7 @@ pub fn direct(lines: &[Line], start: (f64, f64), end: (f64, f64)) -> Option<Stri
                 }
             }
             let approach = crate::distance(start.0, start.1, stop.lat, stop.lon);
-            if approach <= 800.0
+            if approach <= MAX_ENDPOINT_METERS
                 && !stop.name.is_empty()
                 && board.is_none_or(|(old, _)| approach < old)
             {
@@ -232,7 +234,7 @@ mod tests {
             lat: 53.0,
             lon,
         };
-        let lines = [
+        let mut lines = [
             Line {
                 reference: "A".into(),
                 stops: vec![stop("Start", 9.0), stop("Change", 9.1)],
@@ -249,6 +251,8 @@ mod tests {
             "{route}"
         );
         assert!(one_transfer(&lines, (53.0, 9.2), (53.0, 9.0)).is_none());
+        lines[1].stops[0].lon = 9.103;
+        assert!(one_transfer(&lines, (53.0, 9.0), (53.0, 9.2)).is_none());
     }
 
     #[test]
