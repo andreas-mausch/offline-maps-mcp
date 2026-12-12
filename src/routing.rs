@@ -421,6 +421,8 @@ fn directions(
 ) -> Vec<Maneuver> {
     const STRAIGHT_THRESHOLD_DEG: f64 = 30.0;
     const U_TURN_THRESHOLD_DEG: f64 = 150.0;
+    const MAX_CONNECTOR_M: f64 = 30.0;
+    const CONTINUATION_LOOKAHEAD_M: f64 = 80.0;
     fn bearing((lat, lon): Coordinates, (next_lat, next_lon): Coordinates) -> f64 {
         let (lat, next_lat) = (lat.to_radians(), next_lat.to_radians());
         let delta = (next_lon - lon).to_radians();
@@ -434,6 +436,8 @@ fn directions(
     };
     let mut steps = vec![Maneuver::new(Action::Start, 0.0, first)];
     let mut leg = 0.0;
+    let turn_angle =
+        |incoming: f64, outgoing: f64| (outgoing - incoming + 180.0).rem_euclid(360.0) - 180.0;
     for (i, pair) in points.windows(2).enumerate() {
         let crossing_streets = if i > 0 && names[i].name.is_none() && names[i - 1].name.is_none() {
             crossings(i)
@@ -443,7 +447,20 @@ fn directions(
         if i > 0 && names[i] != names[i - 1] {
             let incoming = bearing(pair[0], points[i - 1]) + 180.0;
             let outgoing = bearing(pair[0], pair[1]);
-            let angle = (outgoing - incoming + 180.0).rem_euclid(360.0) - 180.0;
+            let angle = turn_angle(incoming, outgoing);
+            // A short connector can have a misleading bearing when it joins
+            // a separately mapped path that continues in the same direction.
+            let continues = names[i - 1].name.is_some()
+                && names[i].name.is_none()
+                && names[i].reference.is_none()
+                && meters(pair[0], pair[1]) <= MAX_CONNECTOR_M
+                && (i + 1..names.len())
+                    .take_while(|&j| names[j] == names[i])
+                    .map(|j| points[j + 1])
+                    .find(|&p| meters(pair[0], p) >= CONTINUATION_LOOKAHEAD_M)
+                    .is_some_and(|p| {
+                        turn_angle(incoming, bearing(pair[0], p)).abs() <= STRAIGHT_THRESHOLD_DEG
+                    });
             let action = if angle.abs() >= U_TURN_THRESHOLD_DEG {
                 Action::UTurn
             } else if angle < -STRAIGHT_THRESHOLD_DEG {
@@ -453,8 +470,10 @@ fn directions(
             } else {
                 Action::Continue
             };
-            steps.push(Maneuver::new(action, leg, names[i]));
-            leg = 0.0;
+            if !continues {
+                steps.push(Maneuver::new(action, leg, names[i]));
+                leg = 0.0;
+            }
         }
         steps
             .last_mut()

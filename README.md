@@ -132,7 +132,8 @@ On unnamed paths, a junction with a named road branching to both sides
 can add optional `crossing_hints` to the preceding maneuver. Each hint
 contains the crossed `street_name` and `distance_from_maneuver_m` along
 the path. Hints do not split maneuvers or guarantee a marked or legally
-usable crossing.
+usable crossing. A short connector onto an unnamed path that continues
+in the same direction can be grouped into the preceding instruction.
 
 ```json
 {"action":"turn_left","distance_from_previous_step_m":607,"street_name":"Rödingsmarkt","road_ref":null}
