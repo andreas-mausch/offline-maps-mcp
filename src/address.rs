@@ -1,8 +1,8 @@
 use crate::poi::{Value, fields, signed};
 use anyhow::{Result, ensure};
 use std::io::{Read, Seek, SeekFrom};
+use std::ops::Range;
 use std::sync::Arc;
-use std::{collections::HashMap, ops::Range};
 
 // Field numbers in the OsmAnd OBF address schema.
 mod field {
@@ -26,30 +26,6 @@ mod field {
 const CITY_COORDINATE_BITS: u32 = 31;
 const ADDRESS_COORDINATE_BITS: u32 = 24;
 const CITY_TO_ADDRESS_SHIFT: u32 = CITY_COORDINATE_BITS - ADDRESS_COORDINATE_BITS;
-const VARINT_PAYLOAD_BITS: u32 = 7;
-
-#[derive(Default)]
-pub struct NameIndex {
-    buckets: Vec<(String, Vec<Range<usize>>)>,
-}
-
-impl NameIndex {
-    pub fn candidates(&self, query: &str) -> Vec<usize> {
-        let mut ids = Vec::new();
-        for (prefix, streets) in &self.buckets {
-            if query
-                .split_whitespace()
-                .any(|word| word.starts_with(prefix) || prefix.starts_with(word))
-            {
-                ids.extend(streets.iter().flat_map(Clone::clone));
-            }
-        }
-        ids.sort_unstable();
-        ids.dedup();
-        ids
-    }
-}
-
 fn index_buckets(
     table: &[u8],
     prefix: &str,
@@ -75,74 +51,115 @@ fn index_buckets(
     Ok(())
 }
 
-fn read_names(
-    section: &[u8],
-    streets: &HashMap<usize, Range<usize>>,
-    index: &mut NameIndex,
-) -> Result<()> {
-    const NAME_INDEX: u64 = 7;
-    const TABLE: u64 = 4;
-    const ATOM: u64 = 4;
-    const OBJECT_TYPE: u64 = 3;
-    const STREET_TYPE: u64 = 4;
-    const STREET_OFFSET: u64 = 5;
-    for field in fields(section) {
-        let (NAME_INDEX, Value::Bytes(names)) = field? else {
-            continue;
-        };
-        for field in fields(names) {
-            let (TABLE, Value::Bytes(table)) = field? else {
-                continue;
-            };
-            let base = table.as_ptr() as usize - section.as_ptr() as usize;
-            index_buckets(table, "", 0, &mut |key, offset| {
-                let absolute = base
-                    .checked_add(offset)
-                    .ok_or_else(|| anyhow::anyhow!("address bucket offset overflow"))?;
-                let mut raw = section
-                    .get(absolute..)
-                    .ok_or_else(|| anyhow::anyhow!("address bucket outside section"))?;
-                let size = usize::try_from(crate::obf::varint(&mut raw)?)?;
-                let bucket = raw
-                    .get(..size)
-                    .ok_or_else(|| anyhow::anyhow!("truncated address bucket"))?;
-                let mut ranges = Vec::new();
-                for field in fields(bucket) {
-                    let (ATOM, Value::Bytes(atom)) = field? else {
-                        continue;
-                    };
-                    let mut kind = 0;
-                    for field in fields(atom) {
-                        match field? {
-                            (OBJECT_TYPE, Value::Number(n)) => kind = n,
-                            (STREET_OFFSET, Value::Number(n)) if kind == STREET_TYPE => {
-                                if let Some(range) = absolute
-                                    .checked_sub(usize::try_from(n)?)
-                                    .and_then(|p| streets.get(&p))
-                                {
-                                    ranges.push(range.clone());
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-                if !ranges.is_empty() {
-                    index.buckets.push((key, ranges));
-                }
-                Ok(())
-            })?;
-        }
-    }
-    Ok(())
-}
-
 pub struct Address {
     pub label: String,
     pub city: Arc<str>,
     pub postcode: String,
     pub lat: f64,
     pub lon: f64,
+}
+
+pub fn find_streets(
+    input: &mut (impl Read + Seek),
+    start: u64,
+    size: u64,
+    query: &str,
+) -> Result<std::collections::BTreeMap<u64, u64>> {
+    use crate::poi::{Field, bytes, next};
+    let end = start + size;
+    let mut streets = std::collections::BTreeMap::new();
+    input.seek(SeekFrom::Start(start))?;
+    while let Some((field, value)) = next(input, end, false)? {
+        let Field::Block(pos, len) = value else {
+            continue;
+        };
+        if field == 7 {
+            while let Some((field, value)) = next(input, pos + len, false)? {
+                let Field::Block(base, size) = value else {
+                    continue;
+                };
+                if field == 4 {
+                    let table = bytes(input, size)?;
+                    index_buckets(&table, "", 0, &mut |prefix, offset| {
+                        if !query
+                            .split_whitespace()
+                            .any(|word| word.starts_with(&prefix) || prefix.starts_with(word))
+                        {
+                            return Ok(());
+                        }
+                        let bucket = base + offset as u64;
+                        for field in fields(&read_record(input, bucket, base..pos + len)?) {
+                            let (4, Value::Bytes(atom)) = field? else {
+                                continue;
+                            };
+                            let mut kind = 0;
+                            let mut street = None;
+                            for field in fields(atom) {
+                                match field? {
+                                    (3, Value::Number(n)) => kind = n,
+                                    (5, Value::Number(n)) if kind == 4 => {
+                                        street = bucket.checked_sub(n)
+                                    }
+                                    (6, Value::Number(n)) if let Some(street) = street => {
+                                        if let Some(city) = bucket.checked_sub(n)
+                                            && (start..pos).contains(&street)
+                                            && (start..pos).contains(&city)
+                                        {
+                                            streets.entry(street).or_insert(city);
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        Ok(())
+                    })?;
+                }
+                input.seek(SeekFrom::Start(base + size))?;
+            }
+        }
+        input.seek(SeekFrom::Start(pos + len))?;
+    }
+    Ok(streets)
+}
+
+fn read_record(input: &mut (impl Read + Seek), offset: u64, bounds: Range<u64>) -> Result<Vec<u8>> {
+    let (_, size) = record_payload(input, offset, bounds)?;
+    crate::poi::bytes(input, size)
+}
+
+pub fn record_payload(
+    input: &mut (impl Read + Seek),
+    offset: u64,
+    bounds: Range<u64>,
+) -> Result<(u64, u64)> {
+    ensure!(bounds.contains(&offset), "address record outside index");
+    input.seek(SeekFrom::Start(offset))?;
+    let size = crate::obf::varint(input)?;
+    let pos = input.stream_position()?;
+    ensure!(
+        pos <= bounds.end && size <= bounds.end - pos,
+        "truncated address record"
+    );
+    Ok((pos, size))
+}
+
+pub fn read_named_street(
+    input: &mut (impl Read + Seek),
+    street: u64,
+    city: u64,
+    bounds: Range<u64>,
+) -> Result<Vec<Address>> {
+    let (name, x, y) = read_city(&read_record(input, city, bounds.clone())?)?;
+    let mut result = Vec::new();
+    read_street(
+        &read_record(input, street, bounds)?,
+        &name,
+        x,
+        y,
+        &mut result,
+    )?;
+    Ok(result)
 }
 
 /// Location of an OBF `StreetIndex` record and its computed address bounds.
@@ -261,47 +278,6 @@ fn read_city(city: &[u8]) -> Result<(Arc<str>, i64, i64)> {
         }
     }
     Ok((name.into(), x, y))
-}
-
-pub fn read(bytes: &[u8], result: &mut Vec<Address>, index: &mut NameIndex) -> Result<()> {
-    let mut streets = HashMap::new();
-    for field in fields(bytes) {
-        let (field::INDEX_CITY_GROUP, Value::Bytes(group)) = field? else {
-            continue;
-        };
-        let mut cities = Vec::new();
-        let mut blocks = Vec::new();
-        for field in fields(group) {
-            match field? {
-                (field::GROUP_CITY, Value::Bytes(city)) => cities.push(city),
-                (field::GROUP_CITY_BLOCK, Value::Bytes(block)) => blocks.push(block),
-                _ => {}
-            }
-        }
-        ensure!(
-            cities.len() == blocks.len(),
-            "address cities and blocks do not match"
-        );
-        for (city, block) in cities.into_iter().zip(blocks) {
-            let (name, x, y) = read_city(city)?;
-            for field in fields(block) {
-                if let (field::BLOCK_STREET, Value::Bytes(street)) = field? {
-                    let start = result.len();
-                    read_street(street, &name, x, y, result)?;
-                    if start != result.len() {
-                        let length_bytes = (usize::BITS - street.len().leading_zeros())
-                            .max(1)
-                            .div_ceil(VARINT_PAYLOAD_BITS);
-                        let offset = street.as_ptr() as usize
-                            - bytes.as_ptr() as usize
-                            - length_bytes as usize;
-                        streets.insert(offset, start..result.len());
-                    }
-                }
-            }
-        }
-    }
-    read_names(bytes, &streets, index)
 }
 
 fn read_street(

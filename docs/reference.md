@@ -78,7 +78,9 @@ Reverse geocoding builds a street bounding-box index on first use by
 scanning one OBF `StreetIndex` record at a time. It retains offsets and
 computed address bounds, not the decoded address list, and only reloads
 records whose address bounds intersect the query area.
-Address name search and routing still load full sections on first use.
+Address name search reads the on-disk name index and fetches referenced
+street and city records on demand. Routing still loads full sections on
+first use.
 
 The goal for all map data, including addresses, roads, and transit, is to
 read only the blocks needed for a query, without loading entire datasets

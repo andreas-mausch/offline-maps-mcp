@@ -158,7 +158,6 @@ enum RouteResult {
 struct MapServer {
     poi_cache: poi::TileCache,
     maps: Vec<MapFile>,
-    addresses: Deferred<Addresses>,
     reverse_index: Deferred<Vec<Vec<address::StreetIndexRef>>>,
     routes: Deferred<Routes>,
 }
@@ -166,6 +165,23 @@ struct MapServer {
 enum MapBlock {
     Poi(Vec<poi::Poi>),
     Address(Vec<address::Address>),
+}
+
+impl MapServer {
+    fn cache_addresses(
+        &self,
+        key: (usize, u64),
+        addresses: Vec<address::Address>,
+    ) -> std::sync::Arc<MapBlock> {
+        let weight = addresses.capacity() * size_of::<address::Address>()
+            + addresses
+                .iter()
+                .map(|a| a.label.capacity() + a.postcode.capacity() + a.city.len())
+                .sum::<usize>();
+        let block = std::sync::Arc::new(MapBlock::Address(addresses));
+        self.poi_cache.insert(key, block.clone(), weight);
+        block
+    }
 }
 
 type Deferred<T> = OnceLock<anyhow::Result<T>>;
@@ -186,11 +202,6 @@ impl MapFile {
         ensure!(bytes.len() as u64 == size, "truncated OBF section");
         Ok(bytes)
     }
-}
-
-struct Addresses {
-    addresses: Vec<address::Address>,
-    names: address::NameIndex,
 }
 
 struct Routes {
@@ -354,18 +365,51 @@ impl MapServer {
         if needle.is_empty() {
             return Ok(Json(Hits { hits: Vec::new() }));
         }
-        let data = deferred(&self.addresses, || load_addresses(&self.maps))?;
-        Ok(Json(Hits {
-            hits: data
-                .names
-                .candidates(&needle)
-                .into_iter()
-                .map(|i| &data.addresses[i])
-                .filter(|a| a.label.to_lowercase().contains(&needle))
-                .take(30)
-                .map(AddressHit::from)
-                .collect(),
-        }))
+        let mut hits = Vec::new();
+        for (i, map) in self.maps.iter().enumerate() {
+            let result = (|| -> anyhow::Result<()> {
+                let mut file = std::io::BufReader::new(std::fs::File::open(&map.path)?);
+                for &(_, offset, size) in map.sections.iter().filter(|s| s.0 == 7) {
+                    for (street, city) in address::find_streets(&mut file, offset, size, &needle)? {
+                        let bounds = offset..offset + size;
+                        let (payload, _) =
+                            address::record_payload(&mut file, street, bounds.clone())?;
+                        let block = if let Some(block) = self.poi_cache.get(&(i, payload)) {
+                            block
+                        } else {
+                            self.cache_addresses(
+                                (i, payload),
+                                address::read_named_street(&mut file, street, city, bounds)?,
+                            )
+                        };
+                        let MapBlock::Address(addresses) = &*block else {
+                            unreachable!()
+                        };
+                        hits.extend(
+                            addresses
+                                .iter()
+                                .filter(|a| a.label.to_lowercase().contains(&needle))
+                                .take(30 - hits.len())
+                                .map(AddressHit::from),
+                        );
+                        if hits.len() == 30 {
+                            return Ok(());
+                        }
+                    }
+                }
+                Ok(())
+            })();
+            result.map_err(|e| {
+                rmcp::ErrorData::internal_error(
+                    format!("cannot search addresses in {}: {e:#}", map.path.display()),
+                    None,
+                )
+            })?;
+            if hits.len() == 30 {
+                break;
+            }
+        }
+        Ok(Json(Hits { hits }))
     }
 
     #[tool(description = "Find the nearest mapped building address within the given radius")]
@@ -407,14 +451,7 @@ impl MapServer {
                             None,
                         )
                     })?;
-                    let weight = addresses.capacity() * size_of::<address::Address>()
-                        + addresses
-                            .iter()
-                            .map(|a| a.label.capacity() + a.postcode.capacity() + a.city.len())
-                            .sum::<usize>();
-                    let block = std::sync::Arc::new(MapBlock::Address(addresses));
-                    self.poi_cache.insert(key, block.clone(), weight);
-                    block
+                    self.cache_addresses(key, addresses)
                 };
                 let MapBlock::Address(addresses) = &*block else {
                     unreachable!()
@@ -660,18 +697,6 @@ fn visit_pois(
     Ok(())
 }
 
-fn load_addresses(maps: &[MapFile]) -> anyhow::Result<Addresses> {
-    let mut addresses = Vec::new();
-    let mut names = address::NameIndex::default();
-    for map in maps {
-        for &section in map.sections.iter().filter(|s| s.0 == 7) {
-            address::read(&map.read(section)?, &mut addresses, &mut names)
-                .with_context(|| format!("cannot decode addresses in {}", map.path.display()))?;
-        }
-    }
-    Ok(Addresses { addresses, names })
-}
-
 fn load_reverse_index(maps: &[MapFile]) -> anyhow::Result<Vec<Vec<address::StreetIndexRef>>> {
     maps.iter()
         .map(|map| {
@@ -780,7 +805,6 @@ async fn main() -> anyhow::Result<()> {
     MapServer {
         poi_cache: cache::Cache::new(64 * 1024 * 1024),
         maps,
-        addresses: OnceLock::new(),
         reverse_index: OnceLock::new(),
         routes: OnceLock::new(),
     }
