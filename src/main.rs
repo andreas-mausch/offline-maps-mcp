@@ -11,6 +11,7 @@ struct MapServer {
     inventory: String,
     pois: Vec<poi::Poi>,
     addresses: Vec<address::Address>,
+    address_latitudes: Vec<usize>,
     graph: routing::Graphs,
     lines: Vec<transit::Line>,
 }
@@ -123,17 +124,25 @@ impl MapServer {
                 None,
             ));
         }
-        Ok(self
-            .addresses
+        // Great-circle distance is at least the north–south separation.
+        let span = (q.radius_m / EARTH_RADIUS_M).to_degrees() + 1e-9;
+        let first = self
+            .address_latitudes
+            .partition_point(|&i| self.addresses[i].lat < q.lat - span);
+        let last = self
+            .address_latitudes
+            .partition_point(|&i| self.addresses[i].lat <= q.lat + span);
+        Ok(self.address_latitudes[first..last]
             .iter()
-            .filter_map(|a| {
+            .filter_map(|&i| {
+                let a = &self.addresses[i];
                 let d = distance(q.lat, q.lon, a.lat, a.lon);
-                (d <= q.radius_m).then_some((d, a))
+                (d <= q.radius_m).then_some((d, i, a))
             })
-            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .min_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)))
             .map_or_else(
                 || "No mapped address within radius".into(),
-                |(d, a)| format!("{}, {:.1} m", a.display(), d),
+                |(d, _, a)| format!("{}, {:.1} m", a.display(), d),
             ))
     }
     #[tool(
@@ -268,12 +277,14 @@ struct ReverseQuery {
     radius_m: f64,
 }
 
+const EARTH_RADIUS_M: f64 = 6_371_000.0;
+
 fn distance(lat: f64, lon: f64, other_lat: f64, other_lon: f64) -> f64 {
     let a = ((other_lat - lat).to_radians() / 2.0).sin().powi(2)
         + lat.to_radians().cos()
             * other_lat.to_radians().cos()
             * ((other_lon - lon).to_radians() / 2.0).sin().powi(2);
-    12_742_000.0 * a.clamp(0.0, 1.0).sqrt().asin()
+    2.0 * EARTH_RADIUS_M * a.clamp(0.0, 1.0).sqrt().asin()
 }
 
 #[tool_handler]
@@ -343,10 +354,13 @@ async fn main() -> anyhow::Result<()> {
         !inventory.is_empty(),
         "usage: geo-osm-obf-mcp FILE.obf [FILE.obf ...]"
     );
+    let mut address_latitudes: Vec<_> = (0..addresses.len()).collect();
+    address_latitudes.sort_unstable_by(|&a, &b| addresses[a].lat.total_cmp(&addresses[b].lat));
     MapServer {
         inventory: inventory.join("\n"),
         pois,
         addresses,
+        address_latitudes,
         graph,
         lines,
     }
