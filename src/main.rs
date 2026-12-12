@@ -924,10 +924,40 @@ fn load_transit(maps: &[MapFile], retain_lines: bool) -> anyhow::Result<TransitD
     })
 }
 
+fn map_paths(inputs: impl IntoIterator<Item = PathBuf>) -> anyhow::Result<Vec<PathBuf>> {
+    let mut paths = Vec::new();
+    for path in inputs {
+        let metadata = std::fs::metadata(&path)
+            .with_context(|| format!("cannot access {}", path.display()))?;
+        if !metadata.is_dir() {
+            paths.push(path);
+            continue;
+        }
+        let entries = std::fs::read_dir(&path)
+            .with_context(|| format!("cannot read directory {}", path.display()))?;
+        let mut files = Vec::new();
+        for entry in entries {
+            let file = entry
+                .with_context(|| format!("cannot read entry in {}", path.display()))?
+                .path();
+            if file
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("obf"))
+                && file.is_file()
+            {
+                files.push(file);
+            }
+        }
+        files.sort();
+        paths.extend(files);
+    }
+    Ok(paths)
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let mut maps = Vec::new();
-    for path in std::env::args_os().skip(1).map(PathBuf::from) {
+    for path in map_paths(std::env::args_os().skip(1).map(PathBuf::from))? {
         let obf::Directory {
             version,
             sections,
@@ -952,7 +982,7 @@ async fn main() -> anyhow::Result<()> {
     }
     ensure!(
         !maps.is_empty(),
-        "usage: geo-osm-obf-mcp FILE.obf [FILE.obf ...]"
+        "no map files found; usage: geo-osm-obf-mcp FILE_OR_DIRECTORY [FILE_OR_DIRECTORY ...]"
     );
     MapServer {
         poi_cache: cache::Cache::new(512 * 1024 * 1024),

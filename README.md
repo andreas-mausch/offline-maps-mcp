@@ -23,7 +23,9 @@ works offline depends on the client and model you use.
      /absolute/path/to/your-region.obf
    ```
 
-Pass more `.obf` paths to load more maps. To check your setup, ask your
+Pass individual `.obf` paths, directories, or both. A directory includes all
+`.obf` files directly inside it (including `.wiki.obf`), without scanning
+subdirectories. Restart the server after adding files. To check your setup, ask your
 assistant: “Which maps are loaded?”
 
 > [!TIP]
