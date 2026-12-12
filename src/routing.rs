@@ -119,8 +119,10 @@ pub struct Graphs {
 }
 
 impl Graphs {
-    pub fn index_walk_vertices(&mut self) {
-        self.foot.index_walk_vertices();
+    pub fn index_vertices(&mut self) {
+        for graph in [&mut self.car, &mut self.bicycle, &mut self.foot] {
+            graph.index_vertices();
+        }
     }
     pub fn get(&self, profile: Profile) -> Option<&Graph> {
         Some(match profile {
@@ -179,7 +181,8 @@ fn allows_car(highway: &str, access: [Option<&str>; 4]) -> bool {
 #[derive(Default)]
 pub struct Graph {
     edges: HashMap<Point, Vec<Edge>>,
-    walk_vertices: Vec<Point>,
+    sources: Vec<Point>,
+    destinations: Vec<(Point, Option<Arc<str>>)>,
 }
 
 struct Edge {
@@ -255,36 +258,25 @@ pub struct RoadRoute {
 }
 
 impl Graph {
-    pub fn index_walk_vertices(&mut self) {
-        self.walk_vertices = self.edges.keys().copied().collect();
-        self.walk_vertices.sort_unstable();
+    fn index_vertices(&mut self) {
+        self.sources = self.edges.keys().copied().collect();
+        self.sources.sort_unstable();
+        self.destinations = self
+            .edges
+            .values()
+            .flatten()
+            .map(|edge| (edge.to, edge.label.highway.clone()))
+            .collect();
+        self.destinations.sort_unstable();
+        self.destinations.dedup();
     }
 
     pub fn walk(&self, from: Coordinates, to: Coordinates, limit: f64) -> Option<RoadRoute> {
-        const SNAP_RADIUS_M: f64 = 100.0;
         let snap = |target: Coordinates| {
-            let angular = (SNAP_RADIUS_M / crate::EARTH_RADIUS_M).to_degrees();
-            let latitude = (target.0.abs() + angular).min(90.0);
-            let span = (angular / latitude.to_radians().cos()).min(180.0);
-            let bounds = (target.1 - span, target.1 + span);
-            let candidates = if bounds.0 < -180.0 || bounds.1 > 180.0 {
-                &self.walk_vertices[..]
-            } else {
-                let first = self
-                    .walk_vertices
-                    .partition_point(|&p| coords(p).1 < bounds.0);
-                let last = self
-                    .walk_vertices
-                    .partition_point(|&p| coords(p).1 <= bounds.1);
-                &self.walk_vertices[first..last]
-            };
-            candidates
-                .iter()
-                .copied()
-                .map(|p| (meters(coords(p), target), p))
-                .filter(|(d, _)| *d <= SNAP_RADIUS_M)
-                .min_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)))
-                .map(|(_, p)| p)
+            nearest(
+                candidates(&self.sources, target, |&p| p).iter().copied(),
+                target,
+            )
         };
         self.route_between(snap(from)?, snap(to)?, (limit * 1000.0) as u64, |_| true)
     }
@@ -302,27 +294,19 @@ impl Graph {
         end: Coordinates,
         filters: &crate::filters::TypeFilters,
     ) -> Option<RoadRoute> {
-        fn nearest(points: impl Iterator<Item = Point>, target: (f64, f64)) -> Option<Point> {
-            points
-                .map(|p| (meters(coords(p), target), p))
-                .filter(|(d, _)| *d <= 100.0)
-                .min_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)))
-                .map(|(_, p)| p)
-        }
         let allowed = |edge: &Edge| filters.allows(edge.label.highway.as_deref());
         let start = nearest(
-            self.edges
+            candidates(&self.sources, start, |&p| p)
                 .iter()
-                .filter(|(_, edges)| edges.iter().any(allowed))
-                .map(|(&p, _)| p),
+                .copied()
+                .filter(|p| self.edges[p].iter().any(allowed)),
             start,
         )?;
         let end = nearest(
-            self.edges
-                .values()
-                .flatten()
-                .filter(|edge| allowed(edge))
-                .map(|edge| edge.to),
+            candidates(&self.destinations, end, |entry| entry.0)
+                .iter()
+                .filter(|(_, highway)| filters.allows(highway.as_deref()))
+                .map(|&(p, _)| p),
             end,
         )?;
         self.route_between(start, end, u64::MAX, allowed)
@@ -460,13 +444,41 @@ impl Graph {
     }
 }
 
+const SNAP_RADIUS_M: f64 = 100.0;
+
+fn candidates<T>(vertices: &[T], target: Coordinates, point: impl Fn(&T) -> Point) -> &[T] {
+    let angular = (SNAP_RADIUS_M / crate::EARTH_RADIUS_M).to_degrees();
+    let latitude = (target.0.abs() + angular).min(90.0);
+    let span = (angular / latitude.to_radians().cos()).min(180.0);
+    let (west, east) = (target.1 - span, target.1 + span);
+    if west < -180.0 || east > 180.0 {
+        return vertices;
+    }
+    let first = vertices.partition_point(|entry| longitude(point(entry).0) < west);
+    let last = vertices.partition_point(|entry| longitude(point(entry).0) <= east);
+    &vertices[first..last]
+}
+
+fn nearest(points: impl Iterator<Item = Point>, target: Coordinates) -> Option<Point> {
+    points
+        .map(|p| (meters(coords(p), target), p))
+        .filter(|(d, _)| *d <= SNAP_RADIUS_M)
+        .min_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)))
+        .map(|(_, p)| p)
+}
+
+const COORD_SCALE: f64 = (1u64 << 31) as f64;
+
+fn longitude(x: u32) -> f64 {
+    360.0 * x as f64 / COORD_SCALE - 180.0
+}
+
 fn coords((x, y): Point) -> (f64, f64) {
-    const SCALE: f64 = (1u64 << 31) as f64;
-    let lat = (std::f64::consts::PI * (1.0 - 2.0 * y as f64 / SCALE))
+    let lat = (std::f64::consts::PI * (1.0 - 2.0 * y as f64 / COORD_SCALE))
         .sinh()
         .atan()
         .to_degrees();
-    (lat, 360.0 * x as f64 / SCALE - 180.0)
+    (lat, longitude(x))
 }
 
 fn meters(a: (f64, f64), b: (f64, f64)) -> f64 {
@@ -802,6 +814,7 @@ mod tests {
         };
         graph.add(&[a, b], "", false, &road("motorway"));
         graph.add(&[b, c], "", false, &road("residential"));
+        graph.index_vertices();
         let filters = crate::filters::TypeFilters {
             exclude: vec!["motorway".into()],
             ..Default::default()
@@ -814,6 +827,19 @@ mod tests {
                     .allows(edge.label.highway.as_deref()))
                 .is_none()
         );
+    }
+
+    #[test]
+    fn snaps_to_a_oneway_destination_without_outgoing_edges() {
+        let a = (1 << 30, 1 << 30);
+        let b = ((1 << 30) + 512, 1 << 30);
+        let mut graph = Graph::default();
+        graph.add(&[a, b], "yes", false, &RoadLabel::default());
+        graph.index_vertices();
+        let route = graph
+            .route(coords(a), coords(b), &Default::default())
+            .unwrap();
+        assert_eq!(route.points, [coords(a), coords(b)]);
     }
 
     #[test]

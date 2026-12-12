@@ -571,7 +571,7 @@ async fn main() -> anyhow::Result<()> {
     );
     let mut address_latitudes: Vec<_> = (0..addresses.len()).collect();
     address_latitudes.sort_unstable_by(|&a, &b| addresses[a].lat.total_cmp(&addresses[b].lat));
-    graph.index_walk_vertices();
+    graph.index_vertices();
     let road_types = |profile| {
         graph
             .get(profile)
