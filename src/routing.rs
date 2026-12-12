@@ -4,20 +4,43 @@ use std::collections::HashMap;
 
 type Rules<'a> = HashMap<u64, (&'a str, &'a str)>;
 
+// Field numbers from the OsmAnd OBF routing schema.
+mod field {
+    pub const INDEX_RULE: u64 = 2;
+    pub const INDEX_ROOT_BOX: u64 = 3;
+    pub const INDEX_ENCODED_BLOCK: u64 = 15;
+    pub const RULE_TAG: u64 = 3;
+    pub const RULE_VALUE: u64 = 5;
+    pub const RULE_ID: u64 = 7;
+    pub const BOX_LEFT: u64 = 1;
+    pub const BOX_TOP: u64 = 3;
+    pub const BOX_DATA_OFFSET: u64 = 5;
+    pub const BOX_CHILD: u64 = 7;
+    pub const BLOCK_ROAD: u64 = 6;
+    pub const BLOCK_RESTRICTION: u64 = 7;
+    pub const ROAD_POINTS: u64 = 1;
+    pub const ROAD_TYPES: u64 = 7;
+    pub const RESTRICTION_TYPE: u64 = 1;
+    pub const RESTRICTION_FROM: u64 = 2;
+    pub const RESTRICTION_TO: u64 = 3;
+}
+
+const COORDINATE_SHIFT: u32 = 4;
+
 fn read_rules(section: &[u8]) -> Result<Rules<'_>> {
     let mut rules = HashMap::new();
     let mut next_id = 1;
     for field in fields(section) {
-        let (2, Value::Bytes(rule)) = field? else {
+        let (field::INDEX_RULE, Value::Bytes(rule)) = field? else {
             continue;
         };
         let (mut id, mut tag, mut value) = (next_id, "", "");
         next_id += 1;
         for field in fields(rule) {
             match field? {
-                (3, Value::Bytes(s)) => tag = std::str::from_utf8(s)?,
-                (5, Value::Bytes(s)) => value = std::str::from_utf8(s)?,
-                (7, Value::Number(n)) => id = n,
+                (field::RULE_TAG, Value::Bytes(s)) => tag = std::str::from_utf8(s)?,
+                (field::RULE_VALUE, Value::Bytes(s)) => value = std::str::from_utf8(s)?,
+                (field::RULE_ID, Value::Number(n)) => id = n,
                 _ => {}
             }
         }
@@ -34,11 +57,13 @@ pub fn inspect(section: &[u8], graph: &mut Graphs) -> Result<(usize, usize, usiz
     let rules = read_rules(section)?;
     for field in fields(section) {
         match field? {
-            (15, Value::Bytes(block)) => {
+            (field::INDEX_ENCODED_BLOCK, Value::Bytes(block)) => {
                 blocks += 1;
                 restrictions += count_restrictions(block)?;
             }
-            (3, Value::Bytes(root)) => roads += tree(section, root, (0, 0), 0, &rules, graph)?,
+            (field::INDEX_ROOT_BOX, Value::Bytes(root)) => {
+                roads += tree(section, root, (0, 0), 0, &rules, graph)?
+            }
             _ => {}
         }
     }
@@ -48,16 +73,22 @@ pub fn inspect(section: &[u8], graph: &mut Graphs) -> Result<(usize, usize, usiz
 fn count_restrictions(block: &[u8]) -> Result<usize> {
     let mut count = 0;
     for field in fields(block) {
-        let (7, Value::Bytes(record)) = field? else {
+        let (field::BLOCK_RESTRICTION, Value::Bytes(record)) = field? else {
             continue;
         };
-        let mut present = 0;
+        let (mut kind, mut from, mut to) = (None, None, None);
         for field in fields(record) {
-            if let (tag @ 1..=3, Value::Number(_)) = field? {
-                present |= 1 << tag;
+            match field? {
+                (field::RESTRICTION_TYPE, Value::Number(n)) => kind = Some(n),
+                (field::RESTRICTION_FROM, Value::Number(n)) => from = Some(n),
+                (field::RESTRICTION_TO, Value::Number(n)) => to = Some(n),
+                _ => {}
             }
         }
-        ensure!(present == 0b1110, "incomplete turn restriction");
+        ensure!(
+            kind.is_some() && from.is_some() && to.is_some(),
+            "incomplete turn restriction"
+        );
         count += 1;
     }
     Ok(count)
@@ -224,11 +255,13 @@ fn tree(
     ensure!(depth < 64, "routing tree is too deep");
     let (mut x, mut y) = origin;
     let mut shift = None;
-    for field in fields_with_fixed_offset(node, Some(5)) {
+    for field in fields_with_fixed_offset(node, Some(field::BOX_DATA_OFFSET)) {
         match field? {
-            (1, Value::Number(n)) => x = origin.0 + signed(n)?,
-            (3, Value::Number(n)) => y = origin.1 + signed(n)?,
-            (5, Value::Bytes(raw)) => shift = Some(u32::from_be_bytes(raw.try_into()?) as usize),
+            (field::BOX_LEFT, Value::Number(n)) => x = origin.0 + signed(n)?,
+            (field::BOX_TOP, Value::Number(n)) => y = origin.1 + signed(n)?,
+            (field::BOX_DATA_OFFSET, Value::Bytes(raw)) => {
+                shift = Some(u32::from_be_bytes(raw.try_into()?) as usize)
+            }
             _ => {}
         }
     }
@@ -247,7 +280,7 @@ fn tree(
             .get(..size)
             .ok_or_else(|| anyhow::anyhow!("truncated routing block"))?;
         for field in fields(block) {
-            if let (6, Value::Bytes(road)) = field? {
+            if let (field::BLOCK_ROAD, Value::Bytes(road)) = field? {
                 let mut geometry = Vec::new();
                 let mut highway = "";
                 let mut access = [None; 4];
@@ -256,10 +289,14 @@ fn tree(
                 let mut roundabout = false;
                 for field in fields(road) {
                     match field? {
-                        (1, Value::Bytes(points)) => {
-                            decode_points(points, (x >> 4, y >> 4), |p| geometry.push(p))?;
+                        (field::ROAD_POINTS, Value::Bytes(points)) => {
+                            decode_points(
+                                points,
+                                (x >> COORDINATE_SHIFT, y >> COORDINATE_SHIFT),
+                                |p| geometry.push(p),
+                            )?;
                         }
-                        (7, Value::Bytes(mut types)) => {
+                        (field::ROAD_TYPES, Value::Bytes(mut types)) => {
                             while !types.is_empty() {
                                 let id = crate::obf::varint(&mut types)?;
                                 match rules.get(&id).copied() {
@@ -301,8 +338,8 @@ fn tree(
             }
         }
     }
-    for field in fields_with_fixed_offset(node, Some(5)) {
-        if let (7, Value::Bytes(child)) = field? {
+    for field in fields_with_fixed_offset(node, Some(field::BOX_DATA_OFFSET)) {
+        if let (field::BOX_CHILD, Value::Bytes(child)) = field? {
             roads += tree(section, child, (x, y), depth + 1, rules, graph)?;
         }
     }
@@ -314,14 +351,18 @@ fn decode_points(
     (mut x, mut y): (i64, i64),
     mut emit: impl FnMut((u32, u32)),
 ) -> Result<()> {
+    const LIMIT: i64 = 1 << (31 - COORDINATE_SHIFT);
     while !data.is_empty() {
         x += signed(crate::obf::varint(&mut data)?)?;
         y += signed(crate::obf::varint(&mut data)?)?;
         ensure!(
-            (0..1 << 27).contains(&x) && (0..1 << 27).contains(&y),
+            (0..LIMIT).contains(&x) && (0..LIMIT).contains(&y),
             "routing point outside map"
         );
-        emit(((x as u32) << 4, (y as u32) << 4));
+        emit((
+            (x as u32) << COORDINATE_SHIFT,
+            (y as u32) << COORDINATE_SHIFT,
+        ));
     }
     Ok(())
 }
