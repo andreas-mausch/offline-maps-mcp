@@ -662,100 +662,7 @@ fn tree(
         let pos = input.stream_position()?;
         ensure!(pos <= end && size <= end - pos, "truncated routing block");
         let block = bytes(input, size)?;
-        let mut strings = Vec::<Arc<str>>::new();
-        for field in fields(&block) {
-            if let (field::BLOCK_STRING_TABLE, Value::Bytes(table)) = field? {
-                for entry in fields(table) {
-                    if let (field::STRING_TABLE_ENTRY, Value::Bytes(text)) = entry? {
-                        strings.push(Arc::from(std::str::from_utf8(text)?));
-                    }
-                }
-            }
-        }
-        for field in fields(&block) {
-            if let (field::BLOCK_ROAD, Value::Bytes(road)) = field? {
-                let mut geometry = Vec::new();
-                let mut highway = "";
-                let mut access = [None; 4];
-                let (mut bicycle, mut foot, mut bike_oneway) = (None, None, None);
-                let mut oneway = "";
-                let mut roundabout = false;
-                let (mut name, mut reference) = (None, None);
-                for field in fields(road) {
-                    match field? {
-                        (field::ROAD_STRING_NAMES, Value::Bytes(mut names)) => {
-                            while !names.is_empty() {
-                                let id = crate::obf::varint(&mut names)?;
-                                let index = usize::try_from(crate::obf::varint(&mut names)?)?;
-                                let text = strings.get(index).filter(|s| !s.is_empty());
-                                match rules.get(&id).map(|rule| rule.0) {
-                                    Some("name") => name = text,
-                                    Some("ref") => reference = text,
-                                    _ => {}
-                                }
-                            }
-                        }
-                        (field::ROAD_POINTS, Value::Bytes(points)) => {
-                            decode_points(
-                                points,
-                                (x >> COORDINATE_SHIFT, y >> COORDINATE_SHIFT),
-                                |p| geometry.push(p),
-                            )?;
-                        }
-                        (field::ROAD_TYPES, Value::Bytes(mut types)) => {
-                            while !types.is_empty() {
-                                let id = crate::obf::varint(&mut types)?;
-                                match rules.get(&id).copied() {
-                                    Some(("highway", value)) => highway = value,
-                                    Some(("access", value)) => access[0] = Some(value),
-                                    Some(("vehicle", value)) => access[1] = Some(value),
-                                    Some(("motor_vehicle", value)) => access[2] = Some(value),
-                                    Some(("motorcar", value)) => access[3] = Some(value),
-                                    Some(("bicycle", value)) => bicycle = Some(value),
-                                    Some(("foot", value)) => foot = Some(value),
-                                    Some(("oneway:bicycle", value)) => bike_oneway = Some(value),
-                                    Some(("oneway", value)) => oneway = value,
-                                    Some(("junction", "roundabout")) => roundabout = true,
-                                    _ => {}
-                                }
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                if !highway.is_empty() && !geometry.is_empty() {
-                    let label = RoadLabel {
-                        highway: Some(Arc::from(highway)),
-                        name: name.cloned(),
-                        reference: reference.cloned(),
-                    };
-                    roads += 1;
-                    if graph.includes(Profile::Car) && allows_car(highway, access) {
-                        graph.car.add(
-                            &geometry,
-                            oneway,
-                            roundabout || matches!(highway, "motorway" | "motorway_link"),
-                            &label,
-                        );
-                    }
-                    if graph.includes(Profile::Bicycle)
-                        && allows_active(highway, &[access[0], access[1], bicycle], true)
-                    {
-                        graph.bicycle.add(
-                            &geometry,
-                            bike_oneway.unwrap_or(oneway),
-                            roundabout,
-                            &label,
-                        );
-                    }
-                    if graph.includes(Profile::Foot)
-                        && allows_active(highway, &[access[0], foot], false)
-                    {
-                        graph.foot.add(&geometry, "no", false, &label);
-                    }
-                }
-            }
-        }
+        roads += decode_block(&block, (x, y), rules, graph)?;
     }
     input.seek(SeekFrom::Start(node.start))?;
     while let Some((field, value)) = next(input, node.end, Some(field::BOX_DATA_OFFSET))? {
@@ -764,6 +671,107 @@ fn tree(
                 roads += tree(input, pos..pos + size, end, (x, y), depth + 1, rules, graph)?;
             }
             input.seek(SeekFrom::Start(pos + size))?;
+        }
+    }
+    Ok(roads)
+}
+
+fn decode_block(
+    block: &[u8],
+    (x, y): (i64, i64),
+    rules: &Rules<'_>,
+    graph: &mut Graphs,
+) -> Result<usize> {
+    let mut roads = 0;
+    let mut strings = Vec::<Arc<str>>::new();
+    for field in fields(block) {
+        if let (field::BLOCK_STRING_TABLE, Value::Bytes(table)) = field? {
+            for entry in fields(table) {
+                if let (field::STRING_TABLE_ENTRY, Value::Bytes(text)) = entry? {
+                    strings.push(Arc::from(std::str::from_utf8(text)?));
+                }
+            }
+        }
+    }
+    for field in fields(block) {
+        if let (field::BLOCK_ROAD, Value::Bytes(road)) = field? {
+            let mut geometry = Vec::new();
+            let mut highway = "";
+            let mut access = [None; 4];
+            let (mut bicycle, mut foot, mut bike_oneway) = (None, None, None);
+            let mut oneway = "";
+            let mut roundabout = false;
+            let (mut name, mut reference) = (None, None);
+            for field in fields(road) {
+                match field? {
+                    (field::ROAD_STRING_NAMES, Value::Bytes(mut names)) => {
+                        while !names.is_empty() {
+                            let id = crate::obf::varint(&mut names)?;
+                            let index = usize::try_from(crate::obf::varint(&mut names)?)?;
+                            let text = strings.get(index).filter(|s| !s.is_empty());
+                            match rules.get(&id).map(|rule| rule.0) {
+                                Some("name") => name = text,
+                                Some("ref") => reference = text,
+                                _ => {}
+                            }
+                        }
+                    }
+                    (field::ROAD_POINTS, Value::Bytes(points)) => {
+                        decode_points(
+                            points,
+                            (x >> COORDINATE_SHIFT, y >> COORDINATE_SHIFT),
+                            |p| geometry.push(p),
+                        )?;
+                    }
+                    (field::ROAD_TYPES, Value::Bytes(mut types)) => {
+                        while !types.is_empty() {
+                            let id = crate::obf::varint(&mut types)?;
+                            match rules.get(&id).copied() {
+                                Some(("highway", value)) => highway = value,
+                                Some(("access", value)) => access[0] = Some(value),
+                                Some(("vehicle", value)) => access[1] = Some(value),
+                                Some(("motor_vehicle", value)) => access[2] = Some(value),
+                                Some(("motorcar", value)) => access[3] = Some(value),
+                                Some(("bicycle", value)) => bicycle = Some(value),
+                                Some(("foot", value)) => foot = Some(value),
+                                Some(("oneway:bicycle", value)) => bike_oneway = Some(value),
+                                Some(("oneway", value)) => oneway = value,
+                                Some(("junction", "roundabout")) => roundabout = true,
+                                _ => {}
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if !highway.is_empty() && !geometry.is_empty() {
+                let label = RoadLabel {
+                    highway: Some(Arc::from(highway)),
+                    name: name.cloned(),
+                    reference: reference.cloned(),
+                };
+                roads += 1;
+                if graph.includes(Profile::Car) && allows_car(highway, access) {
+                    graph.car.add(
+                        &geometry,
+                        oneway,
+                        roundabout || matches!(highway, "motorway" | "motorway_link"),
+                        &label,
+                    );
+                }
+                if graph.includes(Profile::Bicycle)
+                    && allows_active(highway, &[access[0], access[1], bicycle], true)
+                {
+                    graph
+                        .bicycle
+                        .add(&geometry, bike_oneway.unwrap_or(oneway), roundabout, &label);
+                }
+                if graph.includes(Profile::Foot)
+                    && allows_active(highway, &[access[0], foot], false)
+                {
+                    graph.foot.add(&geometry, "no", false, &label);
+                }
+            }
         }
     }
     Ok(roads)
@@ -793,6 +801,20 @@ fn decode_points(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decodes_a_data_block_without_its_routing_tree() {
+        let mut graphs = Graphs::for_profile(Profile::Car);
+        let rules = HashMap::from([(1, ("highway", "residential"))]);
+        // One road with two delta-encoded points and one type ID.
+        let block = [50, 9, 10, 4, 0, 0, 2, 0, 58, 1, 1];
+        assert_eq!(
+            decode_block(&block, (0, 0), &rules, &mut graphs).unwrap(),
+            1
+        );
+        assert!(graphs.car.edges.contains_key(&(0, 0)));
+        assert!(graphs.foot.edges.is_empty());
+    }
 
     #[test]
     fn directions_accumulate_distance_and_describe_name_changes() {
