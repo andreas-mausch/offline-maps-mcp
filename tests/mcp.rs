@@ -5,30 +5,28 @@ use std::{
 
 #[test]
 #[ignore = "requires the local Hamburg standard map"]
-fn hamburg_transit_stadtpark_to_elbphilharmonie() {
+fn hamburg_transit_planetarium_to_elbphilharmonie() {
     let path = std::env::var_os("HAMBURG_OBF").expect("set HAMBURG_OBF");
     let response = route(
         path.as_ref(),
-        r#"{"profile":"transit","start_lat":53.5928,"start_lon":10.0167,"end_lat":53.5413,"end_lon":9.9841,"include_geometry":true}"#,
+        r#"{"profile":"transit","start_lat":53.59733134361219,"start_lon":10.00880241394043,"end_lat":53.5413,"end_lon":9.9841,"include_geometry":true}"#,
     );
     assert_eq!(response["status"], "transit");
     assert_eq!(response["schedule_checked"], false);
     let options = response["itineraries"].as_array().unwrap();
-    assert_eq!(options[0]["transfers"], 0);
-    assert_eq!(
-        options[0]["legs"][1]["alight"],
-        "Baumwall (Elbphilharmonie)"
-    );
-    let transfer = options.iter().find(|i| i["transfers"] == 1).unwrap();
+    assert_eq!(options[0]["transfers"], 1);
+    let transfer = options.iter().find(|i| i["transfers"] == 2).unwrap();
     let legs = transfer["legs"].as_array().unwrap();
     assert_eq!(
         legs.iter()
             .map(|l| l["mode"].as_str().unwrap())
             .collect::<Vec<_>>(),
-        ["walk", "ride", "ride", "walk"]
+        ["walk", "ride", "ride", "ride", "walk"]
     );
-    assert_eq!(legs[1]["line"], "17");
-    assert_eq!(legs[2]["line"], "607");
+    assert_eq!(legs[1]["board"], "Stadtpark (Planetarium)");
+    assert_eq!(legs[1]["line"], "179");
+    assert_eq!(legs[2]["line"], "6");
+    assert_eq!(legs[3]["line"], "607");
     assert!(
         transfer["walking_distance_m"].as_f64().unwrap()
             < options[0]["walking_distance_m"].as_f64().unwrap()
@@ -40,8 +38,11 @@ fn hamburg_transit_stadtpark_to_elbphilharmonie() {
         assert!(leg["distance_m"].as_f64().unwrap() > 0.0);
         assert!(!leg["geometry"].as_array().unwrap().is_empty());
     }
-    assert_eq!(legs[0]["from"], rmcp::serde_json::json!([53.5928, 10.0167]));
-    assert_eq!(legs[3]["to"], rmcp::serde_json::json!([53.5413, 9.9841]));
+    assert_eq!(
+        legs[0]["from"],
+        rmcp::serde_json::json!([53.59733134361219, 10.00880241394043])
+    );
+    assert_eq!(legs[4]["to"], rmcp::serde_json::json!([53.5413, 9.9841]));
 }
 
 #[test]
