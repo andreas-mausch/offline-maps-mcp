@@ -67,8 +67,14 @@ All seven tools advertise an `outputSchema` and return `structuredContent`.
 The text block contains the same data serialized as JSON for clients that
 only read text blocks. The local transport remains MCP over stdio.
 
-- `list_maps`: `maps` contains map metadata and coverage counts;
-  `route_types` lists every accepted filter value per profile for the loaded maps.
+- `list_maps`: `maps` contains metadata from the OBF directory. Pass
+  `{"details":true}` to decode routing and transit data and include coverage
+  counts and `route_types` (accepted filter values by profile).
+
+Startup reads only the top-level OBF directory. POI, address, and routing
+data are loaded separately on first use and retained for the life of the
+server. Each loader still reads full sections, so a fast startup does not
+make world-sized OBF files practical for queries yet.
 - `search_addresses`, `search_pois`, and `nearby_pois`: `hits` is an
   array, empty when there are no matches. Nearby hits include `distance_m`.
 - `reverse_geocode`: `hit` is an address with `distance_m`, or `null`.
@@ -77,7 +83,7 @@ only read text blocks. The local transport remains MCP over stdio.
 
 | Tool                | Required arguments                             | Optional arguments |
 | ------------------- | ---------------------------------------------- | ------------------ |
-| `list_maps`         | None (`{}`)                                    | None               |
+| `list_maps`         | `details` (optional, defaults to `false`)      | None               |
 | `search_addresses`  | `query` (street and house number)              | None               |
 | `reverse_geocode`   | `lat`, `lon`, `radius_m`                        | None               |
 | `search_pois`       | `query` (name or exact subtype)                 | None               |
@@ -103,7 +109,7 @@ Add `filters` to the route arguments, alongside the coordinates:
 | Only subway rides | `"profile":"transit", "filters":{"include":["subway"]}` |
 | No motorways or ramps | `"profile":"car", "filters":{"exclude":["motorway","motorway_link"]}` |
 
-Call `list_maps` and read `route_types.car`, `.bicycle`, `.foot`, or
+Call `list_maps` with `{"details":true}` and read `route_types.car`, `.bicycle`, `.foot`, or
 `.transit` for the complete, sorted list of valid values. There is no
 fixed list: these are the exact case-sensitive types in the loaded
 routing data for each profile. Road profiles match the OBF `highway`

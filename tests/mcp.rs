@@ -176,11 +176,31 @@ fn call(path: &std::path::Path, tool: &str, arguments: &str) -> rmcp::serde_json
 fn hamburg_inventory() {
     let path = std::env::var_os("HAMBURG_OBF").expect("set HAMBURG_OBF to the extracted map");
     let response = call(path.as_ref(), "list_maps", "{}");
-    let map = &response["maps"][0];
+    assert!(response.get("route_types").is_none());
+    assert!(response["maps"][0].get("routing_blocks").is_none());
+    let details = call(path.as_ref(), "list_maps", r#"{"details":true}"#);
+    let map = &details["maps"][0];
     assert_eq!(map["version"], 2);
     assert!(!map["sections"].as_array().unwrap().is_empty());
     assert!(map["routing_blocks"].as_u64().unwrap() > 0);
     assert!(map["routing_roads"].as_u64().unwrap() > 1000);
+}
+
+#[test]
+fn inventory_does_not_decode_section_payloads() {
+    let path = std::env::temp_dir().join(format!(
+        "geo-osm-invalid-routing-{}.obf",
+        std::process::id()
+    ));
+    // Valid OBF directory, with an invalid one-byte routing section (field 9).
+    std::fs::write(&path, [8, 2, 78, 0, 0, 0, 1, 255, 128, 2, 2]).unwrap();
+    let response = call(&path, "list_maps", "{}");
+    std::fs::remove_file(path).unwrap();
+    assert_eq!(
+        response["maps"][0]["sections"],
+        rmcp::serde_json::json!([9])
+    );
+    assert!(response.get("route_types").is_none());
 }
 
 #[test]

@@ -8,6 +8,8 @@ mod transit;
 use anyhow::{Context, ensure};
 use rmcp::handler::server::wrapper::Json;
 use rmcp::{ServerHandler, ServiceExt, model::ServerConfig, tool, tool_handler, tool_router};
+use std::path::PathBuf;
+use std::sync::OnceLock;
 
 #[derive(serde::Serialize, schemars::JsonSchema)]
 struct Hits<T> {
@@ -32,6 +34,12 @@ struct MapInfo {
     version: u64,
     sections: Vec<u64>,
     created_at: Option<String>,
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    coverage: Option<Coverage>,
+}
+
+#[derive(Clone, Default, serde::Serialize, schemars::JsonSchema)]
+struct Coverage {
     routing_blocks: usize,
     routing_roads: usize,
     encoded_turn_restrictions: usize,
@@ -43,7 +51,14 @@ struct MapInfo {
 #[derive(serde::Serialize, schemars::JsonSchema)]
 struct Maps {
     maps: Vec<MapInfo>,
-    route_types: RouteTypes,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    route_types: Option<RouteTypes>,
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+struct MapQuery {
+    #[serde(default)]
+    details: bool,
 }
 
 #[derive(Clone, serde::Serialize, schemars::JsonSchema)]
@@ -139,14 +154,52 @@ enum RouteResult {
 }
 
 struct MapServer {
-    route_types: RouteTypes,
-    inventory: Vec<MapInfo>,
-    pois: Vec<poi::Poi>,
+    maps: Vec<MapFile>,
+    pois: Deferred<Vec<poi::Poi>>,
+    addresses: Deferred<Addresses>,
+    routes: Deferred<Routes>,
+}
+
+type Deferred<T> = OnceLock<anyhow::Result<T>>;
+
+struct MapFile {
+    path: PathBuf,
+    sections: Vec<obf::Section>,
+    info: MapInfo,
+}
+
+impl MapFile {
+    fn read(&self, (_, offset, size): obf::Section) -> anyhow::Result<Vec<u8>> {
+        use std::io::{Read, Seek, SeekFrom};
+        let mut file = std::fs::File::open(&self.path)?;
+        file.seek(SeekFrom::Start(offset))?;
+        let mut bytes = Vec::new();
+        file.take(size).read_to_end(&mut bytes)?;
+        ensure!(bytes.len() as u64 == size, "truncated OBF section");
+        Ok(bytes)
+    }
+}
+
+struct Addresses {
     addresses: Vec<address::Address>,
-    address_latitudes: Vec<usize>,
-    address_names: address::NameIndex,
+    latitudes: Vec<usize>,
+    names: address::NameIndex,
+}
+
+struct Routes {
+    types: RouteTypes,
+    coverage: Vec<Coverage>,
     graph: routing::Graphs,
     lines: Vec<transit::Line>,
+}
+
+fn deferred<T>(
+    cell: &Deferred<T>,
+    load: impl FnOnce() -> anyhow::Result<T>,
+) -> Result<&T, rmcp::ErrorData> {
+    cell.get_or_init(load)
+        .as_ref()
+        .map_err(|e| rmcp::ErrorData::internal_error(format!("{e:#}"), None))
 }
 
 #[tool_router]
@@ -176,11 +229,12 @@ impl MapServer {
                 None,
             ));
         }
+        let routes = deferred(&self.routes, || load_routes(&self.maps))?;
         let types = match q.profile {
-            routing::Profile::Car => &self.route_types.car,
-            routing::Profile::Bicycle => &self.route_types.bicycle,
-            routing::Profile::Foot => &self.route_types.foot,
-            routing::Profile::Transit => &self.route_types.transit,
+            routing::Profile::Car => &routes.types.car,
+            routing::Profile::Bicycle => &routes.types.bicycle,
+            routing::Profile::Foot => &routes.types.foot,
+            routing::Profile::Transit => &routes.types.transit,
         };
         if let Some(value) = q
             .filters
@@ -189,7 +243,7 @@ impl MapServer {
             .find(|v| !types.contains(*v))
         {
             return Err(rmcp::ErrorData::invalid_params(
-                format!("Unknown route type {value:?} for this profile; see list_maps.route_types"),
+                format!("Unknown route type {value:?}; call list_maps with details: true"),
                 None,
             ));
         }
@@ -198,7 +252,7 @@ impl MapServer {
             include: q.transit_modes,
             ..Default::default()
         });
-        let result = if let Some(graph) = self.graph.get(q.profile) {
+        let result = if let Some(graph) = routes.graph.get(q.profile) {
             if legacy_used {
                 return Err(rmcp::ErrorData::invalid_params(
                     "transit_modes requires the transit profile",
@@ -213,9 +267,12 @@ impl MapServer {
                     geometry: q.include_geometry.then_some(route.points),
                 })
         } else {
-            let foot = self.graph.get(routing::Profile::Foot).expect("foot graph");
+            let foot = routes
+                .graph
+                .get(routing::Profile::Foot)
+                .expect("foot graph");
             let itineraries = transit::itineraries(
-                &self.lines,
+                &routes.lines,
                 start,
                 end,
                 q.include_geometry,
@@ -247,8 +304,7 @@ impl MapServer {
                 None,
             ));
         }
-        let Some((poi, (language, body))) = self
-            .pois
+        let Some((poi, (language, body))) = deferred(&self.pois, || load_pois(&self.maps))?
             .iter()
             .filter(|p| !p.articles.is_empty() && p.name.to_lowercase().contains(&query))
             .filter_map(|p| {
@@ -277,22 +333,23 @@ impl MapServer {
         rmcp::handler::server::wrapper::Parameters(q): rmcp::handler::server::wrapper::Parameters<
             PoiQuery,
         >,
-    ) -> Json<Hits<AddressHit>> {
+    ) -> Result<Json<Hits<AddressHit>>, rmcp::ErrorData> {
         let needle = q.query.trim().to_lowercase();
         if needle.is_empty() {
-            return Json(Hits { hits: Vec::new() });
+            return Ok(Json(Hits { hits: Vec::new() }));
         }
-        Json(Hits {
-            hits: self
-                .address_names
+        let data = deferred(&self.addresses, || load_addresses(&self.maps))?;
+        Ok(Json(Hits {
+            hits: data
+                .names
                 .candidates(&needle)
                 .into_iter()
-                .map(|i| &self.addresses[i])
+                .map(|i| &data.addresses[i])
                 .filter(|a| a.label.to_lowercase().contains(&needle))
                 .take(30)
                 .map(AddressHit::from)
                 .collect(),
-        })
+        }))
     }
 
     #[tool(description = "Find the nearest mapped building address within the given radius")]
@@ -314,17 +371,18 @@ impl MapServer {
         }
         // Great-circle distance is at least the north–south separation.
         let span = (q.radius_m / EARTH_RADIUS_M).to_degrees() + 1e-9;
-        let first = self
-            .address_latitudes
-            .partition_point(|&i| self.addresses[i].lat < q.lat - span);
-        let last = self
-            .address_latitudes
-            .partition_point(|&i| self.addresses[i].lat <= q.lat + span);
+        let data = deferred(&self.addresses, || load_addresses(&self.maps))?;
+        let first = data
+            .latitudes
+            .partition_point(|&i| data.addresses[i].lat < q.lat - span);
+        let last = data
+            .latitudes
+            .partition_point(|&i| data.addresses[i].lat <= q.lat + span);
         Ok(Json(Match {
-            hit: self.address_latitudes[first..last]
+            hit: data.latitudes[first..last]
                 .iter()
                 .filter_map(|&i| {
-                    let a = &self.addresses[i];
+                    let a = &data.addresses[i];
                     let d = distance(q.lat, q.lon, a.lat, a.lon);
                     (d <= q.radius_m).then_some((d, i, a))
                 })
@@ -355,8 +413,7 @@ impl MapServer {
                 None,
             ));
         }
-        let mut hits = self
-            .pois
+        let mut hits = deferred(&self.pois, || load_pois(&self.maps))?
             .iter()
             .filter(|p| {
                 p.categories
@@ -392,8 +449,7 @@ impl MapServer {
             ));
         }
         Ok(Json(Hits {
-            hits: self
-                .pois
+            hits: deferred(&self.pois, || load_pois(&self.maps))?
                 .iter()
                 .filter(|p| {
                     p.name.to_lowercase().contains(&needle)
@@ -406,12 +462,26 @@ impl MapServer {
                 .collect(),
         }))
     }
-    #[tool(description = "List local OBF files and their top-level section field numbers")]
-    fn list_maps(&self) -> Json<Maps> {
-        Json(Maps {
-            maps: self.inventory.clone(),
-            route_types: self.route_types.clone(),
-        })
+    #[tool(
+        description = "List local OBF files. Set details to true to load routing coverage and filter types"
+    )]
+    fn list_maps(
+        &self,
+        rmcp::handler::server::wrapper::Parameters(q): rmcp::handler::server::wrapper::Parameters<
+            MapQuery,
+        >,
+    ) -> Result<Json<Maps>, rmcp::ErrorData> {
+        let mut maps: Vec<_> = self.maps.iter().map(|map| map.info.clone()).collect();
+        let route_types = if q.details {
+            let routes = deferred(&self.routes, || load_routes(&self.maps))?;
+            for (map, coverage) in maps.iter_mut().zip(&routes.coverage) {
+                map.coverage = Some(coverage.clone());
+            }
+            Some(routes.types.clone())
+        } else {
+            None
+        };
+        Ok(Json(Maps { maps, route_types }))
     }
 }
 
@@ -507,70 +577,67 @@ impl ServerHandler for MapServer {
     }
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
-    let mut inventory = Vec::new();
+fn load_pois(maps: &[MapFile]) -> anyhow::Result<Vec<poi::Poi>> {
     let mut pois = Vec::new();
+    for map in maps {
+        for &section in map.sections.iter().filter(|s| s.0 == 8) {
+            poi::read(&map.read(section)?, &mut pois)
+                .with_context(|| format!("cannot decode POIs in {}", map.path.display()))?;
+        }
+    }
+    Ok(pois)
+}
+
+fn load_addresses(maps: &[MapFile]) -> anyhow::Result<Addresses> {
     let mut addresses = Vec::new();
-    let mut address_names = address::NameIndex::default();
+    let mut names = address::NameIndex::default();
+    for map in maps {
+        for &section in map.sections.iter().filter(|s| s.0 == 7) {
+            address::read(&map.read(section)?, &mut addresses, &mut names)
+                .with_context(|| format!("cannot decode addresses in {}", map.path.display()))?;
+        }
+    }
+    let mut latitudes: Vec<_> = (0..addresses.len()).collect();
+    latitudes.sort_unstable_by(|&a, &b| addresses[a].lat.total_cmp(&addresses[b].lat));
+    Ok(Addresses {
+        addresses,
+        latitudes,
+        names,
+    })
+}
+
+fn load_routes(maps: &[MapFile]) -> anyhow::Result<Routes> {
+    let mut coverage = Vec::new();
     let mut graph = routing::Graphs::default();
     let mut lines = Vec::new();
-    for path in std::env::args_os().skip(1).map(std::path::PathBuf::from) {
-        let obf::Directory {
-            version,
-            sections,
-            created_ms,
-        } = (|| obf::inspect(std::io::BufReader::new(std::fs::File::open(&path)?)))()
-            .with_context(|| format!("cannot inspect {}", path.display()))?;
-        let fields: Vec<_> = sections.iter().map(|&(field, _, _)| field).collect();
-        let mut routing_blocks = 0;
+    for map in maps {
+        let mut counts = Coverage::default();
         let mut transit = transit::Coverage::default();
-        let mut routing_roads = 0;
-        let mut routing_restrictions = 0;
-        for (field, offset, size) in sections.into_iter().filter(|s| matches!(s.0, 4 | 7..=9)) {
-            use std::io::{Read, Seek, SeekFrom};
-            let mut file = std::fs::File::open(&path)?;
-            file.seek(SeekFrom::Start(offset))?;
-            let mut bytes = Vec::new();
-            file.take(size).read_to_end(&mut bytes)?;
-            ensure!(bytes.len() as u64 == size, "truncated OBF section");
-            match field {
+        for &section in map.sections.iter().filter(|s| matches!(s.0, 4 | 9)) {
+            let bytes = map.read(section)?;
+            match section.0 {
                 4 => transit
                     .read(&bytes)
                     .and_then(|()| transit::read_lines(&bytes, &mut lines)),
-                7 => address::read(&bytes, &mut addresses, &mut address_names),
-                9 => routing::inspect(&bytes, &mut graph).map(|(blocks, roads, restrictions)| {
-                    routing_blocks += blocks;
-                    routing_roads += roads;
-                    routing_restrictions += restrictions;
+                _ => routing::inspect(&bytes, &mut graph).map(|(blocks, roads, restrictions)| {
+                    counts.routing_blocks += blocks;
+                    counts.routing_roads += roads;
+                    counts.encoded_turn_restrictions += restrictions;
                 }),
-                _ => poi::read(&bytes, &mut pois),
             }
-            .with_context(|| format!("cannot decode section {field} in {}", path.display()))?;
+            .with_context(|| {
+                format!(
+                    "cannot decode section {} in {}",
+                    section.0,
+                    map.path.display()
+                )
+            })?;
         }
-        let created = created_ms
-            .and_then(|ms| i64::try_from(ms).ok())
-            .and_then(chrono::DateTime::from_timestamp_millis)
-            .map(|dt| dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
-        inventory.push(MapInfo {
-            path: path.to_string_lossy().into_owned(),
-            version,
-            sections: fields,
-            created_at: created,
-            routing_blocks,
-            routing_roads,
-            encoded_turn_restrictions: routing_restrictions,
-            transit_routes: transit.routes,
-            transit_routes_with_stops: transit.with_stops,
-            transit_routes_with_schedules: transit.with_schedule,
-        });
+        counts.transit_routes = transit.routes;
+        counts.transit_routes_with_stops = transit.with_stops;
+        counts.transit_routes_with_schedules = transit.with_schedule;
+        coverage.push(counts);
     }
-    ensure!(
-        !inventory.is_empty(),
-        "usage: geo-osm-obf-mcp FILE.obf [FILE.obf ...]"
-    );
-    let mut address_latitudes: Vec<_> = (0..addresses.len()).collect();
-    address_latitudes.sort_unstable_by(|&a, &b| addresses[a].lat.total_cmp(&addresses[b].lat));
     graph.index_vertices();
     let road_types = |profile| {
         graph
@@ -582,7 +649,7 @@ async fn main() -> anyhow::Result<()> {
             .map(str::to_owned)
             .collect()
     };
-    let route_types = RouteTypes {
+    let types = RouteTypes {
         car: road_types(routing::Profile::Car),
         bicycle: road_types(routing::Profile::Bicycle),
         foot: road_types(routing::Profile::Foot),
@@ -592,15 +659,49 @@ async fn main() -> anyhow::Result<()> {
             .map(str::to_owned)
             .collect(),
     };
-    MapServer {
-        route_types,
-        inventory,
-        pois,
-        addresses,
-        address_latitudes,
-        address_names,
+    Ok(Routes {
+        types,
+        coverage,
         graph,
         lines,
+    })
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    let mut maps = Vec::new();
+    for path in std::env::args_os().skip(1).map(PathBuf::from) {
+        let obf::Directory {
+            version,
+            sections,
+            created_ms,
+        } = (|| obf::inspect(std::io::BufReader::new(std::fs::File::open(&path)?)))()
+            .with_context(|| format!("cannot inspect {}", path.display()))?;
+        let info = MapInfo {
+            path: path.to_string_lossy().into_owned(),
+            version,
+            sections: sections.iter().map(|s| s.0).collect(),
+            created_at: created_ms
+                .and_then(|ms| i64::try_from(ms).ok())
+                .and_then(chrono::DateTime::from_timestamp_millis)
+                .map(|dt| dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
+            coverage: None,
+        };
+        maps.push(MapFile {
+            path,
+            sections,
+            info,
+        });
+    }
+    ensure!(
+        !maps.is_empty(),
+        "usage: geo-osm-obf-mcp FILE.obf [FILE.obf ...]"
+    );
+    MapServer {
+        maps,
+        pois: OnceLock::new(),
+        addresses: OnceLock::new(),
+        routes: OnceLock::new(),
     }
     .serve(rmcp::transport::stdio())
     .await?
