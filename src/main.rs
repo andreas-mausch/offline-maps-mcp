@@ -160,6 +160,12 @@ impl MapServer {
         let start = (q.start_lat, q.start_lon);
         let end = (q.end_lat, q.end_lon);
         let result = if let Some(graph) = self.graph.get(q.profile) {
+            if q.transit_modes.is_some() {
+                return Err(rmcp::ErrorData::invalid_params(
+                    "transit_modes requires the transit profile",
+                    None,
+                ));
+            }
             graph.route(start, end).map(|route| RouteResult::Road {
                 distance_m: route.meters,
                 maneuvers: route.directions,
@@ -172,6 +178,7 @@ impl MapServer {
                 start,
                 end,
                 q.include_geometry,
+                q.transit_modes.as_deref(),
                 |a, b, limit| foot.walk(a, b, limit),
             );
             (!itineraries.is_empty()).then_some(RouteResult::Transit {
@@ -375,6 +382,8 @@ struct PoiQuery {
 struct RouteQuery {
     #[serde(default)]
     profile: routing::Profile,
+    /// Transit only: allowed OBF route types, e.g. ["subway"] or ["subway", "bus"]. Omit to allow all types. An empty list allows none.
+    transit_modes: Option<Vec<String>>,
     /// Include road and walking geometry as [latitude, longitude] pairs.
     #[serde(default)]
     include_geometry: bool,

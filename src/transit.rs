@@ -14,6 +14,7 @@ pub struct Coverage {
 
 pub struct Line {
     reference: String,
+    mode: Option<String>,
     stops: Vec<Stop>,
 }
 
@@ -80,6 +81,7 @@ pub fn itineraries(
     start: Coordinates,
     end: Coordinates,
     geometry: bool,
+    modes: Option<&[String]>,
     walk: impl Fn(Coordinates, Coordinates, f64) -> Option<RoadRoute>,
 ) -> Vec<Itinerary> {
     use std::collections::{BTreeMap, HashMap};
@@ -117,6 +119,14 @@ pub fn itineraries(
     let mut by_name = HashMap::<_, Vec<_>>::new();
     let mut frontier = BTreeMap::new();
     for (l, line) in lines.iter().enumerate() {
+        if modes.is_some_and(|allowed| {
+            !line
+                .mode
+                .as_ref()
+                .is_some_and(|mode| allowed.contains(mode))
+        }) {
+            continue;
+        }
         for (i, stop) in line
             .stops
             .iter()
@@ -264,6 +274,7 @@ impl Stop {
 }
 
 pub fn read_lines(section: &[u8], lines: &mut Vec<Line>) -> Result<()> {
+    const ROUTE_TYPE_FIELD: u64 = 3;
     let mut strings = Vec::new();
     for field in fields(section) {
         if let (9, Value::Bytes(table)) = field? {
@@ -284,9 +295,16 @@ pub fn read_lines(section: &[u8], lines: &mut Vec<Line>) -> Result<()> {
             };
             let (mut x, mut y) = (0, 0);
             let mut reference = "";
+            let mut mode = None;
             let mut stops = Vec::new();
             for field in fields(route) {
                 match field? {
+                    (ROUTE_TYPE_FIELD, Value::Number(n)) => {
+                        mode = strings
+                            .get(usize::try_from(n)?)
+                            .copied()
+                            .filter(|s| !s.is_empty())
+                    }
                     (5, Value::Bytes(s)) => reference = std::str::from_utf8(s)?,
                     (15, Value::Bytes(stop)) => {
                         let mut name = "";
@@ -320,6 +338,7 @@ pub fn read_lines(section: &[u8], lines: &mut Vec<Line>) -> Result<()> {
             if !reference.is_empty() && stops.len() >= 2 {
                 lines.push(Line {
                     reference: reference.to_owned(),
+                    mode: mode.map(str::to_owned),
                     stops,
                 });
             }
@@ -364,6 +383,7 @@ mod tests {
         let lines: Vec<_> = (0..3)
             .map(|i| Line {
                 reference: i.to_string(),
+                mode: Some(if i == 1 { "bus" } else { "subway" }.into()),
                 stops: (i..=i + 1)
                     .map(|j| Stop {
                         name: format!("Stop {j}"),
@@ -375,15 +395,16 @@ mod tests {
             .collect();
         let (start, end) = ((53.0, 9.0), (53.0, 9.3));
         let walk = |_, _, _| None;
-        let routes = itineraries(&lines, start, end, false, walk);
+        let routes = itineraries(&lines, start, end, false, None, walk);
+        assert!(itineraries(&lines, start, end, false, Some(&["subway".into()]), walk).is_empty());
         assert_eq!(routes[0].transfers, 2);
         assert_eq!(routes[0].legs.len(), 3);
-        assert!(itineraries(&lines, end, start, false, walk).is_empty());
-        assert!(itineraries(&lines, (53.0, 9.001), end, false, walk).is_empty());
+        assert!(itineraries(&lines, end, start, false, None, walk).is_empty());
+        assert!(itineraries(&lines, (53.0, 9.001), end, false, None, walk).is_empty());
         let mut lines = lines;
         lines[1].stops[0].lon += 0.001;
-        assert!(itineraries(&lines, start, end, false, walk).is_empty());
-        let routes = itineraries(&lines, start, end, false, |a, b, _| {
+        assert!(itineraries(&lines, start, end, false, None, walk).is_empty());
+        let routes = itineraries(&lines, start, end, false, None, |a, b, _| {
             Some(RoadRoute {
                 meters: gap(a, b),
                 points: vec![a, b],

@@ -161,6 +161,11 @@ It searches up to three transfers and offers more-transfer alternatives
 when they reduce walking. A per-stop ranking penalty discourages transit
 detours; it is not a travel-time estimate. `schedule_checked` is `false`.
 
+To restrict rides to the subway, pass `transit_modes: ["subway"]` with
+the `transit` profile. Values match the route types stored in the map.
+Walking legs remain allowed; if no matching itinerary is found, the
+result is `no_route`. Omit the filter to allow all route types.
+
 Endpoint stop candidates are within 800 m in a straight line. Transfer
 candidates have the same name and are within 150 m. Non-coincident points
 need a foot-graph path (up to 1,600 m at endpoints or 400 m at transfers).

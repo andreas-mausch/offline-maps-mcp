@@ -47,6 +47,27 @@ fn hamburg_transit_planetarium_to_elbphilharmonie() {
 
 #[test]
 #[ignore = "requires the local Hamburg standard map"]
+fn hamburg_subway_filter() {
+    let path = std::env::var_os("HAMBURG_OBF").expect("set HAMBURG_OBF");
+    let to_elbphilharmonie = |lat: f64, lon: f64| {
+        route(
+            path.as_ref(),
+            &format!(
+                r#"{{"profile":"transit","transit_modes":["subway"],"start_lat":{lat},"start_lon":{lon},"end_lat":53.5413,"end_lon":9.9841}}"#
+            ),
+        )
+    };
+    assert_eq!(
+        to_elbphilharmonie(53.59733134361219, 10.00880241394043)["status"],
+        "no_route"
+    );
+    let result = to_elbphilharmonie(53.5928, 10.0167);
+    assert_eq!(result["status"], "transit");
+    assert_eq!(result["itineraries"][0]["legs"][1]["line"], "U3");
+}
+
+#[test]
+#[ignore = "requires the local Hamburg standard map"]
 fn hamburg_transit_rejects_incomplete_itinerary() {
     let path = std::env::var_os("HAMBURG_OBF").expect("set HAMBURG_OBF");
     let response = route(
