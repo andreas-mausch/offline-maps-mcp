@@ -89,7 +89,7 @@ pub fn itineraries(
     end: Coordinates,
     geometry: bool,
     filters: &TypeFilters,
-    walk: impl Fn(Coordinates, Coordinates, f64) -> Option<RoadRoute>,
+    mut walk: impl FnMut(Coordinates, &[Coordinates], f64) -> Vec<Option<RoadRoute>>,
 ) -> Vec<Itinerary> {
     use std::collections::{BTreeMap, HashMap};
     const MAX_RIDES: usize = 4;
@@ -97,31 +97,56 @@ pub fn itineraries(
     const MAX_TRANSFER_WALK_M: f64 = 400.0;
     let mut cache = HashMap::new();
     let mut walks = Vec::new();
-    let mut walking = |from: Coordinates, to: Coordinates, limit: f64| {
-        let key = (
-            from.0.to_bits(),
-            from.1.to_bits(),
-            to.0.to_bits(),
-            to.1.to_bits(),
-            limit.to_bits(),
-        );
-        *cache.entry(key).or_insert_with(|| {
-            let route = if from == to {
-                RoadRoute {
-                    meters: 0.0,
-                    points: vec![from],
-                    directions: Vec::new(),
-                }
-            } else {
-                walk(from, to, limit)?
-            };
-            let a = gap(from, *route.points.first()?);
-            let b = gap(*route.points.last()?, to);
-            let cost = route.meters + a + b;
-            let id = walks.len();
-            walks.push((from, to, route, a, b));
-            Some((id, cost))
-        })
+    let mut walking = |from: Coordinates, targets: &[Coordinates], limit: f64| {
+        let key = |to: Coordinates| {
+            (
+                from.0.to_bits(),
+                from.1.to_bits(),
+                to.0.to_bits(),
+                to.1.to_bits(),
+                limit.to_bits(),
+            )
+        };
+        let missing: Vec<_> = targets
+            .iter()
+            .copied()
+            .filter(|&to| from != to && !cache.contains_key(&key(to)))
+            .collect();
+        let mut routes = if missing.is_empty() {
+            Vec::new()
+        } else {
+            walk(from, &missing, limit)
+        }
+        .into_iter();
+        let mut missing = missing.into_iter().peekable();
+        targets
+            .iter()
+            .copied()
+            .map(|to| {
+                let fetched = if missing.next_if_eq(&to).is_some() {
+                    routes.next().flatten()
+                } else {
+                    None
+                };
+                *cache.entry(key(to)).or_insert_with(|| {
+                    let route = if from == to {
+                        RoadRoute {
+                            meters: 0.0,
+                            points: vec![from],
+                            directions: Vec::new(),
+                        }
+                    } else {
+                        fetched?
+                    };
+                    let a = gap(from, *route.points.first()?);
+                    let b = gap(*route.points.last()?, to);
+                    let cost = route.meters + a + b;
+                    let id = walks.len();
+                    walks.push((from, to, route, a, b));
+                    Some((id, cost))
+                })
+            })
+            .collect::<Vec<_>>()
     };
     let mut by_name = HashMap::<_, Vec<_>>::new();
     let mut frontier = BTreeMap::new();
@@ -138,7 +163,7 @@ pub fn itineraries(
             by_name.entry(stop.name.as_str()).or_default().push((l, i));
             if i + 1 < line.stops.len()
                 && gap(start, stop.point()) <= MAX_ENDPOINT_METERS
-                && let Some((id, cost)) = walking(start, stop.point(), MAX_ENDPOINT_WALK_M)
+                && let Some((id, cost)) = walking(start, &[stop.point()], MAX_ENDPOINT_WALK_M)[0]
             {
                 frontier.insert(
                     (l, i),
@@ -179,7 +204,7 @@ pub fn itineraries(
                     candidate
                 };
                 if gap(end, stop.point()) <= MAX_ENDPOINT_METERS
-                    && let Some((id, cost)) = walking(stop.point(), end, MAX_ENDPOINT_WALK_M)
+                    && let Some((id, cost)) = walking(stop.point(), &[end], MAX_ENDPOINT_WALK_M)[0]
                 {
                     let candidate = extend(id, cost);
                     if best
@@ -192,6 +217,7 @@ pub fn itineraries(
                 if count == MAX_RIDES {
                     continue;
                 }
+                let mut transfers = Vec::new();
                 for &(other, index) in &by_name[stop.name.as_str()] {
                     let target = &lines[other].stops[index];
                     if lines[other].reference == line.reference
@@ -200,9 +226,20 @@ pub fn itineraries(
                     {
                         continue;
                     }
-                    if let Some((id, cost)) =
-                        walking(stop.point(), target.point(), MAX_TRANSFER_WALK_M)
-                    {
+                    // Walking can only increase the current cost.
+                    let lower = path.walking_m;
+                    if winners.last().is_some_and(|p| p.walking_m < lower) {
+                        continue;
+                    }
+                    transfers.push(((other, index), target.point()));
+                }
+                let targets: Vec<_> = transfers.iter().map(|(_, point)| *point).collect();
+                for (((other, index), _), result) in
+                    transfers
+                        .into_iter()
+                        .zip(walking(stop.point(), &targets, MAX_TRANSFER_WALK_M))
+                {
+                    if let Some((id, cost)) = result {
                         let candidate = extend(id, cost);
                         let slot = next
                             .entry((other, index))
@@ -403,7 +440,7 @@ mod tests {
             })
             .collect();
         let (start, end) = ((53.0, 9.0), (53.0, 9.3));
-        let walk = |_, _, _| None;
+        let walk = |_, targets: &[Coordinates], _| vec![None; targets.len()];
         let all = TypeFilters::default();
         let subway = TypeFilters {
             include: Some(vec!["subway".into()]),
@@ -419,11 +456,15 @@ mod tests {
         lines[1].stops[0].lon += 0.001;
         assert!(itineraries(&lines, start, end, false, &all, walk).is_empty());
         let routes = itineraries(&lines, start, end, false, &all, |a, b, _| {
-            Some(RoadRoute {
-                meters: gap(a, b),
-                points: vec![a, b],
-                directions: Vec::new(),
-            })
+            b.iter()
+                .map(|&b| {
+                    Some(RoadRoute {
+                        meters: gap(a, b),
+                        points: vec![a, b],
+                        directions: Vec::new(),
+                    })
+                })
+                .collect()
         });
         assert_eq!(routes[0].transfers, 2);
         assert!(matches!(routes[0].legs[1], Leg::Walk { distance_m, .. } if distance_m > 60.0));

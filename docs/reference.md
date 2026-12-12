@@ -85,7 +85,7 @@ first use.
 The goal for all map data, including addresses, roads, and transit, is to
 read only the blocks needed for a query, without loading entire datasets
 into RAM. Nearby POI searches and reverse geocoding share an LRU cache with a
-64 MiB budget based on estimated allocation sizes. This budget does not
+512 MiB budget based on estimated allocation sizes. This budget does not
 cap total process memory or memory used by active queries. Global POI and
 Wikipedia scans bypass the cache so they do not evict local tiles.
 - `search_addresses`, `search_pois`, and `nearby_pois`: `hits` is an

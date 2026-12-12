@@ -91,6 +91,7 @@ pub fn inspect(
                     end,
                     Bounds::default(),
                     0,
+                    area,
                     &mut |input, block| {
                         if let Some((lo, hi)) = area {
                             let b = block.bounds;
@@ -144,6 +145,7 @@ fn count_restrictions(block: &[u8]) -> Result<usize> {
 }
 
 pub type Point = (u32, u32);
+type SearchTree<'a> = HashMap<Point, (u64, Option<(Point, &'a Edge)>)>;
 pub const TILE_SIZE: u32 = 1 << 18;
 pub fn tile_origin(p: Point) -> Point {
     (p.0 / TILE_SIZE * TILE_SIZE, p.1 / TILE_SIZE * TILE_SIZE)
@@ -197,6 +199,19 @@ pub struct Graphs {
 }
 
 impl Graphs {
+    pub fn restrict(&mut self, (lo, hi): (Point, Point)) {
+        for graph in [&mut self.car, &mut self.bicycle, &mut self.foot] {
+            let inside = |p: Point| (lo.0..=hi.0).contains(&p.0) && (lo.1..=hi.1).contains(&p.1);
+            graph.edges.retain(|&source, edges| {
+                if inside(source) {
+                    return true;
+                }
+                edges.retain(|edge| inside(edge.to));
+                !edges.is_empty()
+            });
+            graph.edges.shrink_to_fit();
+        }
+    }
     pub fn into_graph(self, profile: Profile) -> Graph {
         match profile {
             Profile::Car => self.car,
@@ -368,6 +383,7 @@ pub struct RoadRoute {
 
 impl Graph {
     pub fn weight(&self) -> usize {
+        let mut strings = std::collections::HashSet::new();
         self.edges.capacity() * 48
             + self
                 .edges
@@ -380,6 +396,7 @@ impl Graph {
                                 [&e.label.highway, &e.label.name, &e.label.reference]
                                     .into_iter()
                                     .flatten()
+                                    .filter(|s| strings.insert(s.as_ptr()))
                                     .map(|s| 32 + s.len())
                                     .sum::<usize>()
                             })
@@ -513,14 +530,35 @@ impl Graph {
         self.destinations.dedup();
     }
 
-    pub fn walk(&self, from: Coordinates, to: Coordinates, limit: f64) -> Option<RoadRoute> {
+    pub fn walks(
+        &self,
+        from: Coordinates,
+        to: &[Coordinates],
+        limit: f64,
+    ) -> Vec<Option<RoadRoute>> {
         let snap = |target: Coordinates| {
             nearest(
                 candidates(&self.sources, target, |&p| p).iter().copied(),
                 target,
             )
         };
-        self.route_between(snap(from)?, snap(to)?, (limit * 1000.0) as u64, |_| true)
+        let Some(start) = snap(from) else {
+            return vec![None; to.len()];
+        };
+        let targets: Vec<_> = to.iter().copied().map(snap).collect();
+        let visited = self.shortest_tree(
+            start,
+            targets.iter().flatten().copied().collect(),
+            (limit * 1000.0) as u64,
+            |_| true,
+        );
+        targets
+            .into_iter()
+            .map(|target| {
+                let (cost, path) = Self::extract_path(&visited, target?)?;
+                Some(self.make_route(start, cost, &path))
+            })
+            .collect()
     }
 
     pub fn types(&self) -> impl Iterator<Item = &str> {
@@ -556,6 +594,7 @@ impl Graph {
         self.route_between(start, end, u64::MAX, allowed)
     }
 
+    #[cfg(test)]
     fn route_between(
         &self,
         start: Point,
@@ -564,6 +603,10 @@ impl Graph {
         allowed: impl Fn(&Edge) -> bool,
     ) -> Option<RoadRoute> {
         let (cost, path) = self.shortest(start, end, limit_mm, allowed)?;
+        Some(self.make_route(start, cost, &path))
+    }
+
+    fn make_route(&self, start: Point, cost: u64, path: &[&Edge]) -> RoadRoute {
         let points: Vec<_> = std::iter::once(coords(start))
             .chain(path.iter().map(|edge| coords(edge.to)))
             .collect();
@@ -574,11 +617,11 @@ impl Graph {
         let directions = directions(&points, &names, |i| {
             self.crossings(vertices[i - 1], vertices[i], vertices[i + 1])
         });
-        Some(RoadRoute {
+        RoadRoute {
             meters: cost as f64 / 1000.0,
             points,
             directions,
-        })
+        }
     }
 
     fn crossings(&self, previous: Point, junction: Point, next: Point) -> Vec<String> {
@@ -623,6 +666,7 @@ impl Graph {
         names
     }
 
+    #[cfg(test)]
     fn shortest(
         &self,
         start: Point,
@@ -630,6 +674,31 @@ impl Graph {
         limit_mm: u64,
         allowed: impl Fn(&Edge) -> bool,
     ) -> Option<(u64, Vec<&Edge>)> {
+        let visited = self.shortest_tree(start, [end].into(), limit_mm, allowed);
+        Self::extract_path(&visited, end)
+    }
+
+    fn extract_path<'a>(
+        visited: &SearchTree<'a>,
+        mut point: Point,
+    ) -> Option<(u64, Vec<&'a Edge>)> {
+        let cost = visited.get(&point)?.0;
+        let mut path = Vec::new();
+        while let Some((previous, edge)) = visited[&point].1 {
+            path.push(edge);
+            point = previous;
+        }
+        path.reverse();
+        Some((cost, path))
+    }
+
+    fn shortest_tree(
+        &self,
+        start: Point,
+        mut targets: std::collections::HashSet<Point>,
+        limit_mm: u64,
+        allowed: impl Fn(&Edge) -> bool,
+    ) -> SearchTree<'_> {
         use std::{cmp::Reverse, collections::BinaryHeap};
         let mut queue = BinaryHeap::from([Reverse((0, start))]);
         let mut visited = HashMap::from([(start, (0, None))]);
@@ -637,15 +706,9 @@ impl Graph {
             if visited[&p].0 != cost {
                 continue;
             }
-            if p == end {
-                let mut path = Vec::new();
-                let mut current = p;
-                while let Some((previous, edge)) = visited[&current].1 {
-                    path.push(edge);
-                    current = previous;
-                }
-                path.reverse();
-                return Some((cost, path));
+            targets.remove(&p);
+            if targets.is_empty() {
+                break;
             }
             for edge in self
                 .edges
@@ -664,7 +727,7 @@ impl Graph {
                 }
             }
         }
-        None
+        visited
     }
     fn add(&mut self, points: &[Point], oneway: &str, roundabout: bool, label: &RoadLabel) {
         if let Some(types) = &mut self.metadata_types {
@@ -726,7 +789,7 @@ fn longitude(x: u32) -> f64 {
     360.0 * x as f64 / COORD_SCALE - 180.0
 }
 
-fn coords((x, y): Point) -> (f64, f64) {
+pub fn coords((x, y): Point) -> (f64, f64) {
     let lat = (std::f64::consts::PI * (1.0 - 2.0 * y as f64 / COORD_SCALE))
         .sinh()
         .atan()
@@ -860,6 +923,7 @@ fn tree<R: Read + Seek>(
     end: u64,
     parent: Bounds,
     depth: usize,
+    area: Option<(Point, Point)>,
     visit: &mut impl FnMut(&mut R, DataBlockRef) -> Result<()>,
 ) -> Result<()> {
     ensure!(depth < 64, "routing tree is too deep");
@@ -878,6 +942,14 @@ fn tree<R: Read + Seek>(
             _ => {}
         }
     }
+    if let Some((lo, hi)) = area
+        && (bounds.left - 16 > i64::from(hi.0)
+            || bounds.right + 16 < i64::from(lo.0)
+            || bounds.top - 16 > i64::from(hi.1)
+            || bounds.bottom + 16 < i64::from(lo.1))
+    {
+        return Ok(());
+    }
     if let Some(shift) = shift.filter(|&s| s != 0) {
         ensure!(shift < end - node.start, "routing block outside section");
         visit(
@@ -892,7 +964,7 @@ fn tree<R: Read + Seek>(
     while let Some((field, value)) = next(input, node.end, Some(field::BOX_DATA_OFFSET))? {
         if let Field::Block(pos, size) = value {
             if field == field::BOX_CHILD {
-                tree(input, pos..pos + size, end, bounds, depth + 1, visit)?;
+                tree(input, pos..pos + size, end, bounds, depth + 1, area, visit)?;
             }
             input.seek(SeekFrom::Start(pos + size))?;
         }
@@ -1027,6 +1099,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn batches_walk_targets_within_the_distance_limit() {
+        let a = (1 << 30, 1 << 30);
+        let b = (a.0 + 4096, a.1);
+        let c = (b.0 + 4096, a.1);
+        let mut graph = Graph::default();
+        graph.add(&[a, b, c], "no", false, &RoadLabel::default());
+        graph.index_vertices();
+        let routes = graph.walks(coords(a), &[coords(b), coords(c), coords(b)], 100.0);
+        assert_eq!(routes[0].as_ref().unwrap().points, [coords(a), coords(b)]);
+        assert!(routes[1].is_none());
+        assert_eq!(routes[2].as_ref().unwrap().points, [coords(a), coords(b)]);
+    }
+
+    #[test]
     fn enumerates_block_references_without_decoding_payloads() {
         let mut input = std::io::Cursor::new([8, 2, 16, 4, 24, 1, 32, 3, 46, 0, 0, 0, 13, 255]);
         let mut offsets = Vec::new();
@@ -1036,7 +1122,7 @@ mod tests {
             top: 32,
             bottom: 40,
         };
-        tree(&mut input, 0..13, 14, parent, 0, &mut |_, block| {
+        tree(&mut input, 0..13, 14, parent, 0, None, &mut |_, block| {
             offsets.push((block.offset, block.bounds));
             Ok(())
         })

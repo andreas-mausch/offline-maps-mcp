@@ -159,7 +159,6 @@ struct MapServer {
     poi_cache: poi::TileCache,
     maps: Vec<MapFile>,
     reverse_index: Deferred<Vec<Vec<address::StreetIndexRef>>>,
-    routes: std::sync::Mutex<Option<(routing::Profile, Routes)>>,
     transit: Deferred<TransitData>,
 }
 
@@ -179,6 +178,37 @@ impl MapBlock {
 }
 
 impl MapServer {
+    fn transit_walk(
+        &self,
+        from: routing::Coordinates,
+        to: &[routing::Coordinates],
+        limit: f64,
+    ) -> anyhow::Result<Vec<Option<routing::RoadRoute>>> {
+        let p = routing::tile_origin(routing::search_area(from, from, 0.).0);
+        let long = limit > 400.;
+        let key = (
+            usize::MAX - 1,
+            (u64::from(p.0) << 32) | u64::from(p.1) | (u64::from(long) << 63),
+        );
+        let block = if let Some(block) = self.poi_cache.get(&key) {
+            block
+        } else {
+            let d = routing::TILE_SIZE - 1;
+            // The snapped start lies within 100 m, and the longest transit
+            // walk is 1600 m. Leave extra room for coordinate rounding.
+            let area = routing::search_area(
+                routing::coords(p),
+                routing::coords((p.0 + d, p.1 + d)),
+                if long { 1800. } else { 600. },
+            );
+            let graph = self.road_area(routing::Profile::Foot, area)?;
+            let weight = graph.weight();
+            let block = std::sync::Arc::new(MapBlock::Road(graph));
+            self.poi_cache.insert(key, block.clone(), weight);
+            block
+        };
+        Ok(block.road().walks(from, to, limit))
+    }
     fn road_area(
         &self,
         profile: routing::Profile,
@@ -196,6 +226,7 @@ impl MapServer {
                 )?;
             }
         }
+        graphs.restrict(area);
         graphs.index_vertices();
         Ok(graphs.into_graph(profile))
     }
@@ -269,7 +300,6 @@ struct MapFile {
 struct Routes {
     types: RouteTypes,
     coverage: Vec<Coverage>,
-    graph: routing::Graphs,
 }
 
 struct TransitData {
@@ -313,16 +343,6 @@ impl MapServer {
                 "Use filters or transit_modes, not both",
                 None,
             ));
-        }
-        let profile = routing::Profile::Foot;
-        let mut cached = self.routes.lock().unwrap();
-        if q.profile == routing::Profile::Transit
-            && cached.as_ref().is_none_or(|(loaded, _)| *loaded != profile)
-        {
-            *cached = None;
-            let routes = load_routes(&self.maps, Some(profile))
-                .map_err(|e| rmcp::ErrorData::internal_error(format!("{e:#}"), None))?;
-            *cached = Some((profile, routes));
         }
         let transit = if matches!(q.profile, routing::Profile::Transit) {
             Some(deferred(&self.transit, || load_transit(&self.maps, true))?)
@@ -374,21 +394,24 @@ impl MapServer {
                     geometry: q.include_geometry.then_some(route.points),
                 })
         } else {
-            let foot = cached
-                .as_ref()
-                .unwrap()
-                .1
-                .graph
-                .get(routing::Profile::Foot)
-                .expect("foot graph");
+            let mut error = None;
             let itineraries = transit::itineraries(
                 &transit.unwrap().lines,
                 start,
                 end,
                 q.include_geometry,
                 &filters,
-                |a, b, limit| foot.walk(a, b, limit),
+                |a, b, limit| match self.transit_walk(a, b, limit) {
+                    Ok(route) => route,
+                    Err(e) => {
+                        error = Some(e);
+                        vec![None; b.len()]
+                    }
+                },
             );
+            if let Some(e) = error {
+                return Err(rmcp::ErrorData::internal_error(format!("{e:#}"), None));
+            }
             (!itineraries.is_empty()).then_some(RouteResult::Transit {
                 itineraries,
                 schedule_checked: false,
@@ -864,11 +887,7 @@ fn load_routes(maps: &[MapFile], profile: Option<routing::Profile>) -> anyhow::R
         foot: road_types(routing::Profile::Foot),
         transit: Default::default(),
     };
-    Ok(Routes {
-        types,
-        coverage,
-        graph,
-    })
+    Ok(Routes { types, coverage })
 }
 
 fn load_transit(maps: &[MapFile], retain_lines: bool) -> anyhow::Result<TransitData> {
@@ -936,10 +955,9 @@ async fn main() -> anyhow::Result<()> {
         "usage: geo-osm-obf-mcp FILE.obf [FILE.obf ...]"
     );
     MapServer {
-        poi_cache: cache::Cache::new(64 * 1024 * 1024),
+        poi_cache: cache::Cache::new(512 * 1024 * 1024),
         maps,
         reverse_index: OnceLock::new(),
-        routes: Default::default(),
         transit: OnceLock::new(),
     }
     .serve(rmcp::transport::stdio())
