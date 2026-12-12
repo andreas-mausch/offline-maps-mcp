@@ -198,6 +198,7 @@ struct RoadLabel {
 pub enum Action {
     Start,
     Continue,
+    Cross,
     TurnLeft,
     TurnRight,
     UTurn,
@@ -210,6 +211,8 @@ pub struct Maneuver {
     pub distance_from_previous_step_m: f64,
     pub street_name: Option<String>,
     pub road_ref: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub crossing_streets: Vec<String>,
 }
 
 impl Maneuver {
@@ -219,6 +222,7 @@ impl Maneuver {
             distance_from_previous_step_m,
             street_name: label.name.as_deref().map(str::to_owned),
             road_ref: label.reference.as_deref().map(str::to_owned),
+            crossing_streets: Vec::new(),
         }
     }
 }
@@ -284,12 +288,59 @@ impl Graph {
             .chain(path.iter().map(|edge| coords(edge.to)))
             .collect();
         let names: Vec<_> = path.iter().map(|edge| &edge.label).collect();
-        let directions = directions(&points, &names);
+        let vertices: Vec<_> = std::iter::once(start)
+            .chain(path.iter().map(|e| e.to))
+            .collect();
+        let directions = directions(&points, &names, |i| {
+            self.crossings(vertices[i - 1], vertices[i], vertices[i + 1])
+        });
         Some(RoadRoute {
             meters: cost as f64 / 1000.0,
             points,
             directions,
         })
+    }
+
+    fn crossings(&self, previous: Point, junction: Point, next: Point) -> Vec<String> {
+        let vector = |p: Point| {
+            (
+                f64::from(p.0) - f64::from(junction.0),
+                f64::from(p.1) - f64::from(junction.1),
+            )
+        };
+        let (a, b) = (vector(previous), vector(next));
+        let cross = |a: (f64, f64), b: (f64, f64)| a.0 * b.1 - a.1 * b.0;
+        // Orient both route vectors forward. Only count branches that are
+        // on the same side of both vectors, even if the route bends here.
+        let side = |p| {
+            let v = vector(p);
+            let (before, after) = (-cross(a, v), cross(b, v));
+            if before * after > 0.0 {
+                before.signum()
+            } else {
+                0.0
+            }
+        };
+        let branches: Vec<_> = self
+            .edges
+            .get(&junction)
+            .into_iter()
+            .flatten()
+            .filter(|edge| edge.to != previous && edge.to != next)
+            .filter_map(|edge| Some((edge.label.name.as_deref()?, side(edge.to), vector(edge.to))))
+            .collect();
+        let mut names: Vec<_> = branches
+            .iter()
+            .filter(|&&(name, side, v)| {
+                branches.iter().any(|&(other, opposite, w)| {
+                    name == other && side * opposite < 0.0 && v.0 * w.0 + v.1 * w.1 < 0.0
+                })
+            })
+            .map(|&(name, _, _)| name.to_owned())
+            .collect();
+        names.sort_unstable();
+        names.dedup();
+        names
     }
 
     fn shortest(&self, start: Point, end: Point, limit_mm: u64) -> Option<(u64, Vec<&Edge>)> {
@@ -358,7 +409,11 @@ fn meters(a: (f64, f64), b: (f64, f64)) -> f64 {
     crate::distance(a.0, a.1, b.0, b.1)
 }
 
-fn directions(points: &[Coordinates], names: &[&RoadLabel]) -> Vec<Maneuver> {
+fn directions(
+    points: &[Coordinates],
+    names: &[&RoadLabel],
+    crossings: impl Fn(usize) -> Vec<String>,
+) -> Vec<Maneuver> {
     const STRAIGHT_THRESHOLD_DEG: f64 = 30.0;
     const U_TURN_THRESHOLD_DEG: f64 = 150.0;
     fn bearing((lat, lon): Coordinates, (next_lat, next_lon): Coordinates) -> f64 {
@@ -375,11 +430,18 @@ fn directions(points: &[Coordinates], names: &[&RoadLabel]) -> Vec<Maneuver> {
     let mut steps = vec![Maneuver::new(Action::Start, 0.0, first)];
     let mut leg = 0.0;
     for (i, pair) in points.windows(2).enumerate() {
-        if i > 0 && names[i] != names[i - 1] {
+        let crossing_streets = if i > 0 && names[i].name.is_none() && names[i - 1].name.is_none() {
+            crossings(i)
+        } else {
+            Vec::new()
+        };
+        if i > 0 && (names[i] != names[i - 1] || !crossing_streets.is_empty()) {
             let incoming = bearing(pair[0], points[i - 1]) + 180.0;
             let outgoing = bearing(pair[0], pair[1]);
             let angle = (outgoing - incoming + 180.0).rem_euclid(360.0) - 180.0;
-            let action = if angle.abs() >= U_TURN_THRESHOLD_DEG {
+            let action = if !crossing_streets.is_empty() {
+                Action::Cross
+            } else if angle.abs() >= U_TURN_THRESHOLD_DEG {
                 Action::UTurn
             } else if angle < -STRAIGHT_THRESHOLD_DEG {
                 Action::TurnLeft
@@ -388,7 +450,9 @@ fn directions(points: &[Coordinates], names: &[&RoadLabel]) -> Vec<Maneuver> {
             } else {
                 Action::Continue
             };
-            steps.push(Maneuver::new(action, leg, names[i]));
+            let mut step = Maneuver::new(action, leg, names[i]);
+            step.crossing_streets = crossing_streets;
+            steps.push(step);
             leg = 0.0;
         }
         leg += meters(pair[0], pair[1]);
@@ -572,7 +636,11 @@ mod tests {
             name: None,
             reference: Some(Arc::from("HF039")),
         };
-        let steps = directions(&points, &[&first, &first, &second, &RoadLabel::default()]);
+        let steps = directions(
+            &points,
+            &[&first, &first, &second, &RoadLabel::default()],
+            |_| Vec::new(),
+        );
         assert_eq!(steps.len(), 4);
         assert_eq!(steps[1].action, Action::TurnRight);
         assert!((steps[1].distance_from_previous_step_m - 3600.0).abs() < 5.0);
