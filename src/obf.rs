@@ -22,13 +22,21 @@ fn fixed<const N: usize>(input: &mut impl Read) -> Result<[u8; N]> {
 
 pub type Section = (u64, u64, u64);
 
+#[derive(Debug, PartialEq, Eq)]
+pub struct Directory {
+    pub version: u64,
+    pub created_ms: Option<u64>,
+    pub sections: Vec<Section>,
+}
+
 /// Read the top-level OBF directory without loading the section payloads.
-pub fn inspect(mut input: impl Read + Seek) -> Result<(u64, Vec<Section>)> {
+pub fn inspect(mut input: impl Read + Seek) -> Result<Directory> {
     let end = input.seek(SeekFrom::End(0))?;
     input.rewind()?;
     ensure!(varint(&mut input)? == 8, "missing OBF version");
     let version = varint(&mut input)?;
     let mut sections = Vec::new();
+    let mut created_ms = None;
     while input.stream_position()? < end {
         let tag = varint(&mut input)?;
         let field = tag >> 3;
@@ -42,11 +50,18 @@ pub fn inspect(mut input: impl Read + Seek) -> Result<(u64, Vec<Section>)> {
                 input.stream_position()? == end,
                 "trailing data after OBF confirmation"
             );
-            return Ok((version, sections));
+            return Ok(Directory {
+                version,
+                created_ms,
+                sections,
+            });
         }
         let size = match tag & 7 {
             0 => {
-                varint(&mut input)?;
+                let value = varint(&mut input)?;
+                if field == 18 {
+                    created_ms = Some(value);
+                }
                 continue;
             }
             1 => 8,
@@ -82,8 +97,18 @@ mod tests {
     fn indexes_payload_without_decoding_it() {
         assert_eq!(
             inspect(Cursor::new([8, 2, 54, 0, 0, 0, 1, 255, 128, 2, 2])).unwrap(),
-            (2, vec![(6, 7, 1)])
+            Directory {
+                version: 2,
+                created_ms: None,
+                sections: vec![(6, 7, 1)]
+            }
         );
+    }
+
+    #[test]
+    fn reads_optional_creation_timestamp() {
+        let directory = inspect(Cursor::new([8, 2, 144, 1, 232, 7, 128, 2, 2])).unwrap();
+        assert_eq!(directory.created_ms, Some(1000));
     }
 
     #[test]

@@ -246,6 +246,7 @@ name = "geo-osm-obf-mcp"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "chrono",
  "flate2",
  "rmcp",
  "schemars",

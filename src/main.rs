@@ -295,9 +295,12 @@ async fn main() -> anyhow::Result<()> {
     let mut graph = routing::Graphs::default();
     let mut lines = Vec::new();
     for path in std::env::args_os().skip(1).map(std::path::PathBuf::from) {
-        let (version, sections) =
-            (|| obf::inspect(std::io::BufReader::new(std::fs::File::open(&path)?)))()
-                .with_context(|| format!("cannot inspect {}", path.display()))?;
+        let obf::Directory {
+            version,
+            sections,
+            created_ms,
+        } = (|| obf::inspect(std::io::BufReader::new(std::fs::File::open(&path)?)))()
+            .with_context(|| format!("cannot inspect {}", path.display()))?;
         let fields: Vec<_> = sections.iter().map(|&(field, _, _)| field).collect();
         let mut routing_blocks = 0;
         let mut transit = transit::Coverage::default();
@@ -322,8 +325,15 @@ async fn main() -> anyhow::Result<()> {
             }
             .with_context(|| format!("cannot decode section {field} in {}", path.display()))?;
         }
+        let created = created_ms
+            .and_then(|ms| i64::try_from(ms).ok())
+            .and_then(chrono::DateTime::from_timestamp_millis)
+            .map_or_else(
+                || "unknown".into(),
+                |dt| dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            );
         inventory.push(format!(
-            "{:?}: version {version}, sections {fields:?}, routing roads {routing_roads}, transit routes {} ({} with stops, {} with schedules), routing blocks {routing_blocks}",
+            "{:?}: version {version}, sections {fields:?}, created {created}, routing roads {routing_roads}, transit routes {} ({} with stops, {} with schedules), routing blocks {routing_blocks}",
             path, transit.routes, transit.with_stops, transit.with_schedule
         ));
     }
