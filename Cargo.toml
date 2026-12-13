@@ -1,5 +1,5 @@
 [package]
-name = "geo-osm-obf-mcp"
+name = "offline-maps-mcp"
 version = "0.1.0"
 edition = "2024"
 

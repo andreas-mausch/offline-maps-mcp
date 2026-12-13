@@ -133,7 +133,7 @@ fn structured(line: String) -> rmcp::serde_json::Value {
 }
 
 fn call(path: &std::path::Path, tool: &str, arguments: &str) -> rmcp::serde_json::Value {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_geo-osm-obf-mcp"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_offline-maps-mcp"))
         .arg(path)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -189,7 +189,7 @@ fn hamburg_inventory() {
 #[test]
 fn inventory_does_not_decode_section_payloads() {
     let path = std::env::temp_dir().join(format!(
-        "geo-osm-invalid-routing-{}.obf",
+        "offline-maps-mcp-invalid-routing-{}.obf",
         std::process::id()
     ));
     // Valid OBF directory, with an invalid one-byte routing section (field 9).

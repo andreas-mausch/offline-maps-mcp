@@ -242,19 +242,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "geo-osm-obf-mcp"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "chrono",
- "flate2",
- "rmcp",
- "schemars",
- "serde",
- "tokio",
-]
-
-[[package]]
 name = "getrandom"
 version = "0.4.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -365,6 +352,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "071dfc062690e90b734c0b2273ce72ad0ffa95f0c74596bc250dcfd960262841"
 dependencies = [
  "autocfg",
+]
+
+[[package]]
+name = "offline-maps-mcp"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "flate2",
+ "rmcp",
+ "schemars",
+ "serde",
+ "tokio",
 ]
 
 [[package]]

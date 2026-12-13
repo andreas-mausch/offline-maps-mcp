@@ -1184,7 +1184,8 @@ async fn main() -> anyhow::Result<()> {
     }
     ensure!(
         !maps.is_empty(),
-        "no map files found; usage: geo-osm-obf-mcp FILE_OR_DIRECTORY [FILE_OR_DIRECTORY ...]"
+        "no map files found; usage: {} FILE_OR_DIRECTORY [FILE_OR_DIRECTORY ...]",
+        env!("CARGO_BIN_NAME")
     );
     MapServer {
         poi_cache: cache::Cache::new(512 * 1024 * 1024),

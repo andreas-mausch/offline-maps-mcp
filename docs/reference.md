@@ -41,7 +41,7 @@ cargo build --release --locked --offline
 Start the MCP server directly from the repository root:
 
 ```sh
-./target/release/geo-osm-obf-mcp /absolute/path/Germany_hamburg_europe_2.obf
+./target/release/offline-maps-mcp /absolute/path/Germany_hamburg_europe_2.obf
 ```
 
 Pass the optional wiki OBF as a second argument to enable article lookup.
@@ -53,7 +53,7 @@ For normal use, configure your MCP client to launch the process for you.
 For example, from the OpenCode project where you want to use it:
 
 ```sh
-opencode mcp add geo-osm -- /absolute/path/to/geo-osm-obf-mcp/target/release/geo-osm-obf-mcp \
+opencode mcp add offline-maps-mcp -- /absolute/path/to/target/release/offline-maps-mcp \
   /absolute/path/Germany_hamburg_europe_2.obf
 opencode mcp list
 ```

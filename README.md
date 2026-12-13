@@ -1,16 +1,25 @@
-# geo-osm-obf-mcp
+# offline-maps-mcp
 
 ![Offline maps](https://img.shields.io/badge/maps-offline-2E7D32)
 ![OsmAnd OBF](https://img.shields.io/badge/format-OsmAnd%20OBF-1565C0)
 ![Experimental](https://img.shields.io/badge/status-experimental-E65100)
 
-**Offline maps for your AI assistant.** Find addresses and nearby places,
-look up local Wikipedia articles, and plan routes by car, bike, on foot,
-or by public transport. All you need for the map server is one binary
-and your OsmAnd maps. No API key or extra map service required.
+**Offline maps for your AI assistant.** All you need for the map server is
+one binary and your OsmAnd maps. No API key or extra map service required.
 
 Map queries stay local to the server. Whether your AI assistant itself
 works offline depends on the client and model you use.
+
+## Features
+
+- **Address search:** Find coordinates by street name and house number.
+- **Reverse geocoding:** Find the nearest mapped building address to a
+  pair of coordinates.
+- **Place search:** Find places by name or within a radius. Filter nearby
+  results by type, such as cafés or pharmacies.
+- **Experimental routing:** Plan routes by car, by bike, on foot, or by
+  public transport (without timetables).
+- **Offline Wikipedia:** Look up articles from a regional `.wiki.obf` map.
 
 ## Why I built this
 
@@ -37,7 +46,7 @@ Here's why I chose OsmAnd's `.obf` format:
 3. **Connect your MCP client.** Add a local stdio server and configure your client to run this command with your actual paths:
 
    ```sh
-   /absolute/path/to/target/release/geo-osm-obf-mcp \
+   /absolute/path/to/target/release/offline-maps-mcp \
      /absolute/path/to/your-region.obf
    ```
 
