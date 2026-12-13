@@ -504,10 +504,10 @@ impl MapServer {
             ));
         }
         let mut best = None;
-        visit_pois(&self.maps, poi::Selection::All, None, |block| {
+        let mut find = |block: &[poi::Poi], exact_only: bool| {
             for p in block {
                 let name = p.name.to_lowercase();
-                if name.contains(&query)
+                if (name == query || (!exact_only && name.contains(&query)))
                     && (best.is_none() || name == query)
                     && let Some((language, body)) = p
                         .articles
@@ -521,7 +521,30 @@ impl MapServer {
                 }
             }
             ControlFlow::Continue(())
-        })?;
+        };
+        // An indexed exact match needs no substring scan. Keep the scan
+        // for partial titles and maps without a usable name index.
+        let indexed = poi::name_tokens(&query)
+            .max_by_key(String::len)
+            .is_some_and(|needle| {
+                let mut exact = false;
+                let result = visit_pois(
+                    &self.maps,
+                    poi::Selection::NamePrefix(&needle),
+                    None,
+                    |block| {
+                        let found = find(block, true);
+                        exact |= found.is_break();
+                        found
+                    },
+                );
+                result.is_ok() && exact
+            });
+        if !indexed {
+            visit_pois(&self.maps, poi::Selection::All, None, |block| {
+                find(block, false)
+            })?;
+        }
         let Some((name, language, body)) = best else {
             return Ok(Json(Match { hit: None }));
         };
