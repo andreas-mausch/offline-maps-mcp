@@ -660,15 +660,8 @@ impl MapServer {
                 break;
             }
             let hits = self
-                .nearby_pois(rmcp::handler::server::wrapper::Parameters(NearbyQuery {
-                    lat,
-                    lon,
-                    radius_m: 150.0,
-                    subtype: "motorway_junction".into(),
-                }))
-                .ok()?
-                .0
-                .hits;
+                .collect_nearby_pois(lat, lon, 150.0, &["motorway_junction".into()])
+                .ok()?;
             for hit in hits.into_iter().filter(|hit| !hit.place.name.is_empty()) {
                 if let Some(current) = &mut best {
                     if current.name != hit.place.name {
@@ -698,7 +691,7 @@ impl MapServer {
     }
 
     #[tool(
-        description = "Find all local POIs of an exact subtype within a radius in metres, nearest first"
+        description = "Find local POIs within a radius in metres, nearest first. Optionally filter by any of several exact subtypes."
     )]
     fn nearby_pois(
         &self,
@@ -710,15 +703,32 @@ impl MapServer {
             || !(-180.0..=180.0).contains(&q.lon)
             || !q.radius_m.is_finite()
             || q.radius_m <= 0.0
-            || q.subtype.trim().is_empty()
         {
             return Err(rmcp::ErrorData::invalid_params(
-                "Expected valid coordinates, positive radius and a subtype",
+                "Expected valid coordinates and a positive radius",
                 None,
             ));
         }
+        if q.subtypes.iter().any(|s| s.trim().is_empty()) || q.limit == Some(0) {
+            return Err(rmcp::ErrorData::invalid_params(
+                "Expected nonempty subtype names and a positive limit",
+                None,
+            ));
+        }
+        let mut hits = self.collect_nearby_pois(q.lat, q.lon, q.radius_m, &q.subtypes)?;
+        hits.truncate(q.limit.unwrap_or(30));
+        Ok(Json(Hits { hits }))
+    }
+
+    fn collect_nearby_pois(
+        &self,
+        lat: f64,
+        lon: f64,
+        radius_m: f64,
+        subtypes: &[String],
+    ) -> Result<Vec<Nearby<PoiHit>>, rmcp::ErrorData> {
         let mut hits = Vec::new();
-        let area = poi::Area::around(q.lat, q.lon, q.radius_m);
+        let area = poi::Area::around(lat, lon, radius_m);
         visit_pois(
             &self.maps,
             poi::Selection::Area(&area),
@@ -728,13 +738,14 @@ impl MapServer {
                     block
                         .iter()
                         .filter(|p| {
-                            p.categories
-                                .iter()
-                                .any(|(_, s)| s.eq_ignore_ascii_case(q.subtype.trim()))
+                            subtypes.is_empty()
+                                || p.categories.iter().any(|(_, s)| {
+                                    subtypes.iter().any(|t| s.eq_ignore_ascii_case(t.trim()))
+                                })
                         })
                         .filter_map(|p| {
-                            let d = distance(q.lat, q.lon, p.lat, p.lon);
-                            (d <= q.radius_m).then(|| Nearby {
+                            let d = distance(lat, lon, p.lat, p.lon);
+                            (d <= radius_m).then(|| Nearby {
                                 place: p.into(),
                                 distance_m: d,
                             })
@@ -744,7 +755,7 @@ impl MapServer {
             },
         )?;
         hits.sort_by(|a, b| a.distance_m.total_cmp(&b.distance_m));
-        Ok(Json(Hits { hits }))
+        Ok(hits)
     }
     #[tool(description = "Quickly search local POI names by word prefix using the OBF name index")]
     fn search_pois_by_name(
@@ -915,11 +926,17 @@ fn wiki_body(body: &str) -> anyhow::Result<String> {
 }
 
 #[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct NearbyQuery {
     lat: f64,
     lon: f64,
     radius_m: f64,
-    subtype: String,
+    /// Match any listed subtype (case-insensitive). Omit or use [] for all types.
+    #[serde(default)]
+    subtypes: Vec<String>,
+    /// Maximum number of nearest hits. Defaults to 30.
+    #[schemars(range(min = 1))]
+    limit: Option<usize>,
 }
 
 #[derive(serde::Deserialize, schemars::JsonSchema)]

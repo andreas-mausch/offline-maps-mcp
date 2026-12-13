@@ -106,7 +106,7 @@ the parent group in the OBF address index, not the postal locality.
 | `reverse_geocode`   | `lat`, `lon`, `radius_m`                        | None               |
 | `search_pois`        | `query` (name substring or exact subtype)       | None               |
 | `search_pois_by_name`| `query` (name words or prefixes)                | None               |
-| `nearby_pois`       | `lat`, `lon`, `radius_m`, `subtype`              | None               |
+| `nearby_pois`        | `lat`, `lon`, `radius_m`                        | `subtypes`, `limit` |
 | `search_wiki`       | `query` (place name), `language` (e.g. `de`)    | None               |
 | `route`             | `start_lat`, `start_lon`, `end_lat`, `end_lon`  | `profile`, `include_geometry`, `filters` |
 
@@ -148,7 +148,10 @@ still supported for transit but cannot be combined with `filters`.
 
 Use `search_pois_by_name` with `{"query":"Michaelis"}` to find St. Michael's
 Church (the Michel). To find cafés within 500 metres, call `nearby_pois`
-with `{"lat":53.5484,"lon":9.9788,"radius_m":500,"subtype":"cafe"}`.
+with `{"lat":53.5484,"lon":9.9788,"radius_m":500,"subtypes":["cafe"]}`.
+List multiple subtypes to match any of them, or omit `subtypes` (or pass
+`[]`) to include all types. Results are nearest first, with a default
+limit of 30. Set `limit` to change it.
 
 Use `search_addresses` with `{"query":"Englische Planke 1"}` to find
 the Michel's mapped address. Forward address lookup uses street

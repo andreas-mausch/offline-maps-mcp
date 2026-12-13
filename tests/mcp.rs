@@ -243,7 +243,7 @@ fn hamburg_cafes_near_michel() {
     let response = call(
         path.as_ref(),
         "nearby_pois",
-        r#"{"lat":53.5484,"lon":9.9788,"radius_m":500,"subtype":"cafe"}"#,
+        r#"{"lat":53.5484,"lon":9.9788,"radius_m":500,"subtypes":["cafe","restaurant"],"limit":100}"#,
     );
     let hits = response["hits"].as_array().unwrap();
     assert!(!hits.is_empty());
