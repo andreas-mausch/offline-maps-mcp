@@ -65,6 +65,7 @@ pub(crate) fn fields_with_fixed_offset(
 pub struct Poi {
     pub articles: Vec<(String, String)>,
     pub name: String,
+    pub junction_ref: Option<String>,
     pub categories: Vec<(String, String)>,
     pub lat: f64,
     pub lon: f64,
@@ -82,7 +83,10 @@ fn tile_heap_bytes(tile: &Vec<Poi>) -> usize {
                             .map(|(a, b)| a.capacity() + b.capacity())
                             .sum::<usize>()
                 }
-                p.name.capacity() + strings(&p.articles) + strings(&p.categories)
+                p.name.capacity()
+                    + p.junction_ref.as_ref().map_or(0, String::capacity)
+                    + strings(&p.articles)
+                    + strings(&p.categories)
             })
             .sum::<usize>()
 }
@@ -292,7 +296,7 @@ fn local_query_skips_invalid_data_in_an_unrelated_box() {
             Cursor::new(section),
             0,
             section.len() as u64,
-            Some(&area),
+            Selection::Area(&area),
             None,
             |_| panic!("invalid tile should never reach the visitor"),
         )
@@ -346,11 +350,104 @@ fn select(
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+pub enum Selection<'a> {
+    All,
+    Area(&'a Area),
+    NamePrefix(&'a str),
+}
+
+pub fn name_tokens(text: &str) -> impl Iterator<Item = String> + '_ {
+    text.split(|c: char| !c.is_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .map(str::to_lowercase)
+}
+
+// IndexedStringTable stores key fragments followed by a record offset or subtree.
+fn name_table(
+    table: &[u8],
+    parent: &str,
+    needle: &str,
+    offsets: &mut Vec<u64>,
+    depth: usize,
+) -> Result<()> {
+    ensure!(depth < 64, "POI name table nested too deeply");
+    let mut key = String::new();
+    for field in fields_with_fixed_offset(table, Some(4)) {
+        match field? {
+            (3, Value::Bytes(fragment)) => {
+                key = format!("{parent}{}", std::str::from_utf8(fragment)?);
+            }
+            (4, Value::Bytes(offset)) if !key.is_empty() => {
+                if key.starts_with(needle) || needle.starts_with(&key) {
+                    offsets.push(u32::from_be_bytes(offset.try_into()?).into());
+                }
+            }
+            (5, Value::Bytes(child)) if key.starts_with(needle) || needle.starts_with(&key) => {
+                name_table(child, &key, needle, offsets, depth + 1)?;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn select_name(
+    input: &mut (impl Read + Seek),
+    end: u64,
+    needle: &str,
+    offsets: &mut Vec<u64>,
+) -> Result<()> {
+    let mut table = None;
+    while let Some((field, value)) = next(input, end, None)? {
+        let Field::Block(pos, size) = value else {
+            continue;
+        };
+        if field == 3 {
+            let mut records = Vec::new();
+            name_table(&bytes(input, size)?, "", needle, &mut records, 0)?;
+            table = Some((pos, records));
+        } else if field == 5 {
+            if let Some((base, mut records)) = table {
+                records.sort_unstable();
+                records.dedup();
+                for offset in records {
+                    let record = base + offset;
+                    ensure!(
+                        record >= pos && record < end,
+                        "invalid POI name record offset"
+                    );
+                    input.seek(SeekFrom::Start(record))?;
+                    let size = crate::obf::varint(input)?;
+                    ensure!(
+                        size <= end.saturating_sub(input.stream_position()?),
+                        "invalid POI name record length"
+                    );
+                    for field in fields(&bytes(input, size)?) {
+                        if let (3, Value::Bytes(atom)) = field? {
+                            // Ignore suffix masks here: checking decoded names below
+                            // is sufficient and may only add candidate blocks.
+                            for field in fields_with_fixed_offset(atom, Some(14)) {
+                                if let (14, Value::Bytes(shift)) = field? {
+                                    offsets.push(u32::from_be_bytes(shift.try_into()?).into());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            break;
+        }
+        input.seek(SeekFrom::Start(pos + size))?;
+    }
+    Ok(())
+}
+
 pub fn visit(
     mut input: impl Read + Seek,
     start: u64,
     size: u64,
-    area: Option<&Area>,
+    selection: Selection<'_>,
     cache: Option<(&TileCache, usize)>,
     mut visit: impl FnMut(&[Poi]) -> ControlFlow<()>,
 ) -> Result<ControlFlow<()>> {
@@ -366,11 +463,16 @@ pub fn visit(
             3 => tables.categories.push(bytes(&mut input, size)?),
             5 => tables.text_types.push(bytes(&mut input, size)?),
             6 => {
-                if let Some(area) = area {
+                if let Selection::Area(area) = selection {
                     select(&mut input, pos + size, (0, 0, 0), area, &mut offsets, 0)?;
                 }
             }
-            9 if area.is_some() => {
+            4 => {
+                if let Selection::NamePrefix(needle) = selection {
+                    select_name(&mut input, pos + size, needle, &mut offsets)?;
+                }
+            }
+            9 if !matches!(selection, Selection::All) => {
                 offsets.sort_unstable();
                 offsets.dedup();
                 for offset in offsets {
@@ -443,6 +545,7 @@ fn tile_points(
                 let mut types = Vec::new();
                 let mut text_keys = std::collections::VecDeque::new();
                 let mut articles = Vec::new();
+                let mut reference = None;
                 for field in fields(point) {
                     match field? {
                         (2, Value::Number(n)) => dx = Some(signed(n)?),
@@ -462,6 +565,7 @@ fn tile_points(
                         }
                         (15, Value::Bytes(s)) => match text_keys.pop_front().flatten() {
                             Some("name") => name = std::str::from_utf8(s)?,
+                            Some("ref") => reference = Some(std::str::from_utf8(s)?),
                             Some(key) if key == "content" || key.starts_with("content:") => {
                                 articles.push((
                                     key.strip_prefix("content:").unwrap_or("en").into(),
@@ -485,6 +589,13 @@ fn tile_points(
                     );
                     result.push(Poi {
                         name: name.to_owned(),
+                        junction_ref: types
+                            .iter()
+                            .any(|(_, subtype)| subtype == "motorway_junction")
+                            .then_some(reference)
+                            .flatten()
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned),
                         articles,
                         categories: types,
                         lon: x * 360.0 - 180.0,

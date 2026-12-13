@@ -402,8 +402,37 @@ pub struct Maneuver {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub toward_street_name: Option<String>,
     pub road_ref: Option<String>,
+    /// Present at the start of a motorway entrance ramp.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub motorway_entry: Option<MotorwayTransition>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub motorway_interchange: Option<MotorwayTransition>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub motorway_exit: Option<MotorwayTransition>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub crossing_hints: Vec<CrossingHint>,
+}
+
+#[derive(Clone, serde::Serialize, schemars::JsonSchema)]
+pub struct MotorwayTransition {
+    pub road_ref: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub from_road_ref: Option<String>,
+    /// Nearby junction POI, not an explicit link in the road graph.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nearby_junction: Option<NearbyJunction>,
+    #[serde(skip)]
+    pub ramp_ends: [Coordinates; 2],
+}
+
+#[derive(Clone, serde::Serialize, schemars::JsonSchema)]
+pub struct NearbyJunction {
+    pub name: String,
+    /// OBF reference of the junction, e.g. its signed number.
+    #[serde(rename = "ref")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub junction_ref: Option<String>,
+    pub distance_m: f64,
 }
 
 #[derive(Clone, serde::Serialize, schemars::JsonSchema)]
@@ -421,6 +450,9 @@ impl Maneuver {
             way_type: label.highway.as_deref().map(str::to_owned),
             toward_street_name: None,
             road_ref: label.reference.as_deref().map(str::to_owned),
+            motorway_entry: None,
+            motorway_interchange: None,
+            motorway_exit: None,
             crossing_hints: Vec::new(),
         }
     }
@@ -891,6 +923,13 @@ fn meters(a: (f64, f64), b: (f64, f64)) -> f64 {
     crate::distance(a.0, a.1, b.0, b.1)
 }
 
+#[derive(Clone, Copy)]
+enum MotorwayKind {
+    Entry,
+    Interchange,
+    Exit,
+}
+
 fn directions(
     points: &[Coordinates],
     names: &[&RoadLabel],
@@ -916,12 +955,66 @@ fn directions(
     let turn_angle =
         |incoming: f64, outgoing: f64| (outgoing - incoming + 180.0).rem_euclid(360.0) - 180.0;
     for (i, pair) in points.windows(2).enumerate() {
+        let highway = |j: usize| names[j].highway.as_deref();
+        let transition = if i > 0
+            && highway(i - 1) == Some("motorway")
+            && highway(i) == Some("motorway")
+        {
+            names[i - 1]
+                .reference
+                .as_ref()
+                .zip(names[i].reference.as_ref())
+                .filter(|(from, to)| from != to)
+                .map(|(from, to)| {
+                    (
+                        MotorwayKind::Interchange,
+                        MotorwayTransition {
+                            road_ref: Some(to.to_string()),
+                            from_road_ref: Some(from.to_string()),
+                            nearby_junction: None,
+                            ramp_ends: [points[i]; 2],
+                        },
+                    )
+                })
+        } else if highway(i) == Some("motorway_link")
+            && (i == 0 || highway(i - 1) != Some("motorway_link"))
+        {
+            let from_motorway = i > 0 && highway(i - 1) == Some("motorway");
+            (i + 1..names.len())
+                .find(|&j| highway(j) != Some("motorway_link"))
+                .and_then(|j| {
+                    let to_motorway = highway(j) == Some("motorway");
+                    let from_ref = if from_motorway { names[i - 1].reference.as_deref() } else { None };
+                    let to_ref = names[j]
+                        .reference
+                        .as_deref()
+                        .or_else(|| {
+                            names[i..j]
+                                .iter()
+                                .find_map(|label| label.reference.as_deref())
+                        });
+                    let kind = match (from_motorway, to_motorway) {
+                        (false, true) => MotorwayKind::Entry,
+                        (true, false) => MotorwayKind::Exit,
+                        (true, true) if matches!((from_ref, to_ref), (Some(a), Some(b)) if a != b) => MotorwayKind::Interchange,
+                        _ => return None,
+                    };
+                    Some((kind, MotorwayTransition {
+                        road_ref: if matches!(kind, MotorwayKind::Exit) { from_ref } else { to_ref }.map(str::to_owned),
+                        from_road_ref: if matches!(kind, MotorwayKind::Interchange) { from_ref.map(str::to_owned) } else { None },
+                        nearby_junction: None,
+                        ramp_ends: [points[i], points[j]],
+                    }))
+                })
+        } else {
+            None
+        };
         let crossing_streets = if i > 0 && names[i].name.is_none() && names[i - 1].name.is_none() {
             crossings(i)
         } else {
             Vec::new()
         };
-        if i > 0 && !names[i].same_name_and_ref(names[i - 1]) {
+        if i > 0 && (transition.is_some() || !names[i].same_name_and_ref(names[i - 1])) {
             let incoming = bearing(pair[0], points[i - 1]) + 180.0;
             let outgoing = bearing(pair[0], pair[1]);
             let angle = turn_angle(incoming, outgoing);
@@ -950,10 +1043,18 @@ fn directions(
             } else {
                 Action::Continue
             };
-            if !continues {
+            if !continues || transition.is_some() {
                 steps.push(Maneuver::new(action, leg, names[i]));
                 leg = 0.0;
             }
+        }
+        if let Some((kind, transition)) = transition {
+            let step = steps.last_mut().unwrap();
+            *match kind {
+                MotorwayKind::Entry => &mut step.motorway_entry,
+                MotorwayKind::Interchange => &mut step.motorway_interchange,
+                MotorwayKind::Exit => &mut step.motorway_exit,
+            } = Some(transition);
         }
         steps
             .last_mut()

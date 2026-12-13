@@ -116,6 +116,10 @@ struct Category {
 #[derive(serde::Serialize, schemars::JsonSchema)]
 struct PoiHit {
     name: String,
+    /// OBF reference of a motorway junction, e.g. its signed number.
+    #[serde(rename = "ref")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    junction_ref: Option<String>,
     categories: Vec<Category>,
     lat: f64,
     lon: f64,
@@ -125,6 +129,7 @@ impl From<&poi::Poi> for PoiHit {
     fn from(p: &poi::Poi) -> Self {
         Self {
             name: p.name.clone(),
+            junction_ref: p.junction_ref.clone(),
             categories: p
                 .categories
                 .iter()
@@ -431,11 +436,28 @@ impl MapServer {
             }
             self.find_road(q.profile, start, end, &filters)
                 .map_err(|e| rmcp::ErrorData::internal_error(format!("{e:#}"), None))?
-                .map(|route| RouteResult::Road {
-                    distance_m: route.meters,
-                    estimated_duration_s: route.estimated_duration_s,
-                    maneuvers: route.directions,
-                    geometry: q.include_geometry.then_some(route.points),
+                .map(|mut route| {
+                    if q.profile == routing::Profile::Car {
+                        for step in &mut route.directions {
+                            for transition in [
+                                &mut step.motorway_entry,
+                                &mut step.motorway_interchange,
+                                &mut step.motorway_exit,
+                            ]
+                            .into_iter()
+                            .filter_map(Option::as_mut)
+                            {
+                                transition.nearby_junction =
+                                    self.motorway_junction(transition.ramp_ends);
+                            }
+                        }
+                    }
+                    RouteResult::Road {
+                        distance_m: route.meters,
+                        estimated_duration_s: route.estimated_duration_s,
+                        maneuvers: route.directions,
+                        geometry: q.include_geometry.then_some(route.points),
+                    }
                 })
         } else {
             let mut error = None;
@@ -482,7 +504,7 @@ impl MapServer {
             ));
         }
         let mut best = None;
-        visit_pois(&self.maps, None, None, |block| {
+        visit_pois(&self.maps, poi::Selection::All, None, |block| {
             for p in block {
                 let name = p.name.to_lowercase();
                 if name.contains(&query)
@@ -628,6 +650,53 @@ impl MapServer {
         }
         Ok(Json(Match { hit }))
     }
+    fn motorway_junction(
+        &self,
+        ramp_ends: [routing::Coordinates; 2],
+    ) -> Option<routing::NearbyJunction> {
+        let mut best: Option<routing::NearbyJunction> = None;
+        for (i, (lat, lon)) in ramp_ends.into_iter().enumerate() {
+            if i == 1 && ramp_ends[0] == ramp_ends[1] {
+                break;
+            }
+            let hits = self
+                .nearby_pois(rmcp::handler::server::wrapper::Parameters(NearbyQuery {
+                    lat,
+                    lon,
+                    radius_m: 150.0,
+                    subtype: "motorway_junction".into(),
+                }))
+                .ok()?
+                .0
+                .hits;
+            for hit in hits.into_iter().filter(|hit| !hit.place.name.is_empty()) {
+                if let Some(current) = &mut best {
+                    if current.name != hit.place.name {
+                        return None;
+                    }
+                    if let Some(reference) = hit.place.junction_ref {
+                        if current
+                            .junction_ref
+                            .as_ref()
+                            .is_some_and(|r| r != &reference)
+                        {
+                            return None;
+                        }
+                        current.junction_ref = Some(reference);
+                    }
+                    current.distance_m = current.distance_m.min(hit.distance_m);
+                    continue;
+                }
+                best = Some(routing::NearbyJunction {
+                    name: hit.place.name,
+                    junction_ref: hit.place.junction_ref,
+                    distance_m: hit.distance_m,
+                });
+            }
+        }
+        best
+    }
+
     #[tool(
         description = "Find all local POIs of an exact subtype within a radius in metres, nearest first"
     )]
@@ -650,29 +719,74 @@ impl MapServer {
         }
         let mut hits = Vec::new();
         let area = poi::Area::around(q.lat, q.lon, q.radius_m);
-        visit_pois(&self.maps, Some(&area), Some(&self.poi_cache), |block| {
-            hits.extend(
-                block
-                    .iter()
-                    .filter(|p| {
-                        p.categories
-                            .iter()
-                            .any(|(_, s)| s.eq_ignore_ascii_case(q.subtype.trim()))
-                    })
-                    .filter_map(|p| {
-                        let d = distance(q.lat, q.lon, p.lat, p.lon);
-                        (d <= q.radius_m).then(|| Nearby {
-                            place: p.into(),
-                            distance_m: d,
+        visit_pois(
+            &self.maps,
+            poi::Selection::Area(&area),
+            Some(&self.poi_cache),
+            |block| {
+                hits.extend(
+                    block
+                        .iter()
+                        .filter(|p| {
+                            p.categories
+                                .iter()
+                                .any(|(_, s)| s.eq_ignore_ascii_case(q.subtype.trim()))
                         })
-                    }),
-            );
-            ControlFlow::Continue(())
-        })?;
+                        .filter_map(|p| {
+                            let d = distance(q.lat, q.lon, p.lat, p.lon);
+                            (d <= q.radius_m).then(|| Nearby {
+                                place: p.into(),
+                                distance_m: d,
+                            })
+                        }),
+                );
+                ControlFlow::Continue(())
+            },
+        )?;
         hits.sort_by(|a, b| a.distance_m.total_cmp(&b.distance_m));
         Ok(Json(Hits { hits }))
     }
-    #[tool(description = "Search local points of interest by name or subtype")]
+    #[tool(description = "Quickly search local POI names by word prefix using the OBF name index")]
+    fn search_pois_by_name(
+        &self,
+        rmcp::handler::server::wrapper::Parameters(q): rmcp::handler::server::wrapper::Parameters<
+            PoiQuery,
+        >,
+    ) -> Result<Json<Hits<PoiHit>>, rmcp::ErrorData> {
+        let tokens: Vec<_> = poi::name_tokens(&q.query).collect();
+        let Some(needle) = tokens.iter().max_by_key(|word| word.len()) else {
+            return Err(rmcp::ErrorData::invalid_params(
+                "Expected a name with at least one word",
+                None,
+            ));
+        };
+        let mut hits = Vec::new();
+        visit_pois(
+            &self.maps,
+            poi::Selection::NamePrefix(needle),
+            Some(&self.poi_cache),
+            |block| {
+                for p in block {
+                    let words: Vec<_> = poi::name_tokens(&p.name).collect();
+                    if tokens
+                        .iter()
+                        .all(|token| words.iter().any(|word| word.starts_with(token)))
+                    {
+                        hits.push(PoiHit::from(p));
+                        if hits.len() == 30 {
+                            return ControlFlow::Break(());
+                        }
+                    }
+                }
+                ControlFlow::Continue(())
+            },
+        )?;
+        Ok(Json(Hits { hits }))
+    }
+
+    #[tool(
+        description = "Search local points of interest by name substring or exact subtype (full scan)"
+    )]
     fn search_pois(
         &self,
         rmcp::handler::server::wrapper::Parameters(query): rmcp::handler::server::wrapper::Parameters<PoiQuery>,
@@ -685,7 +799,7 @@ impl MapServer {
             ));
         }
         let mut hits = Vec::new();
-        visit_pois(&self.maps, None, None, |block| {
+        visit_pois(&self.maps, poi::Selection::All, None, |block| {
             hits.extend(
                 block
                     .iter()
@@ -838,7 +952,7 @@ impl ServerHandler for MapServer {
 
 fn visit_pois(
     maps: &[MapFile],
-    area: Option<&poi::Area>,
+    selection: poi::Selection<'_>,
     cache: Option<&poi::TileCache>,
     mut visitor: impl FnMut(&[poi::Poi]) -> ControlFlow<()>,
 ) -> Result<(), rmcp::ErrorData> {
@@ -852,7 +966,7 @@ fn visit_pois(
                         file,
                         offset,
                         size,
-                        area,
+                        selection,
                         cache.map(|cache| (cache, index)),
                         &mut visitor,
                     )

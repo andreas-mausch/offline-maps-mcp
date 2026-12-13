@@ -221,6 +221,23 @@ fn hamburg_michel() {
 
 #[test]
 #[ignore = "requires the local Hamburg standard map"]
+fn hamburg_indexed_poi_name_search() {
+    let path = std::env::var_os("HAMBURG_OBF").expect("set HAMBURG_OBF");
+    let result = call(path.as_ref(), "search_pois_by_name", r#"{"query":"Tibar"}"#);
+    assert!(
+        result["hits"].as_array().unwrap().iter().any(|hit| {
+            hit["name"]
+                .as_str()
+                .unwrap()
+                .to_lowercase()
+                .contains("tibarg")
+        }),
+        "{result}"
+    );
+}
+
+#[test]
+#[ignore = "requires the local Hamburg standard map"]
 fn hamburg_cafes_near_michel() {
     let path = std::env::var_os("HAMBURG_OBF").expect("set HAMBURG_OBF to the extracted map");
     let response = call(

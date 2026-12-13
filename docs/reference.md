@@ -104,7 +104,8 @@ the parent group in the OBF address index, not the postal locality.
 | `list_maps`         | `details` (optional, defaults to `false`)      | None               |
 | `search_addresses`  | `query` (street and house number)              | None               |
 | `reverse_geocode`   | `lat`, `lon`, `radius_m`                        | None               |
-| `search_pois`       | `query` (name or exact subtype)                 | None               |
+| `search_pois`        | `query` (name substring or exact subtype)       | None               |
+| `search_pois_by_name`| `query` (name words or prefixes)                | None               |
 | `nearby_pois`       | `lat`, `lon`, `radius_m`, `subtype`              | None               |
 | `search_wiki`       | `query` (place name), `language` (e.g. `de`)    | None               |
 | `route`             | `start_lat`, `start_lon`, `end_lat`, `end_lon`  | `profile`, `include_geometry`, `filters` |
@@ -145,7 +146,7 @@ still supported for transit but cannot be combined with `filters`.
 
 ## Hamburg examples
 
-Use `search_pois` with `{"query":"Michaelis"}` to find St. Michael's
+Use `search_pois_by_name` with `{"query":"Michaelis"}` to find St. Michael's
 Church (the Michel). To find cafés within 500 metres, call `nearby_pois`
 with `{"lat":53.5484,"lon":9.9788,"radius_m":500,"subtype":"cafe"}`.
 
@@ -163,13 +164,24 @@ Pass it as an additional server argument. Call `search_wiki` with
 `{"query":"Michaelis","language":"de"}` to read the article HTML
 stored in that map. The server does not fetch linked images or pages.
 
+`search_pois_by_name` returns up to 30 `hits` from indexed POI sections.
+Each query word must match the start of a word in the displayed name
+(case-insensitive, no spelling or accent expansion). Sections without a
+name index are skipped. Use `search_pois` for arbitrary substrings or
+exact subtype matches; that tool still scans POI sections.
+
 `route` finds a path between mapped vertices within 100 metres of the
 supplied endpoints. The car profile minimizes estimated driving time
 using speeds by road class. It does not use posted speed limits, traffic,
 or delays at intersections. Bicycle and foot still minimize distance.
-The `list_maps` response reports `hh_routing_sections` per map; the router
-does not use these precomputed OsmAnd indexes yet. For example,
-from the Michel towards a nearby road west of Hamburg City Hall:
+The `list_maps` response reports `hh_routing_sections` per map. These
+OsmAnd indexes contain shortcuts for specific profile variants and map
+editions. The router does not use them: their costs and admissible roads
+need not match this server's cost model or the request's road filters.
+Recomputing the cost of a single HH result would not rule out a better
+path under the server's rules.
+
+For example, from the Michel towards a nearby road west of Hamburg City Hall:
 
 ```json
 {"start_lat":53.5484,"start_lon":9.9788,"end_lat":53.5500,"end_lon":9.9900}
@@ -183,6 +195,14 @@ with the same JSON in a text block for older clients. Every result has
 Road results include `distance_m` and `maneuvers`. Car results also include
 the class-based estimate `estimated_duration_s`. Each maneuver has an
 `action`, `distance_from_previous_step_m`, `street_name`, and `road_ref`.
+`motorway_entry` marks an on-ramp, `motorway_exit` an off-ramp, and
+`motorway_interchange` a change between motorway references. `road_ref`
+identifies the motorway entered (or left for an exit); an interchange
+also gives `from_road_ref`. The optional `nearby_junction` is a
+match from nearby junction POIs, not an explicit graph link. It includes
+`ref` when a matching POI supplies an exit number. Its distance
+is measured from the nearer ramp endpoint. Conflicting names or exit
+numbers suppress the match rather than choosing one by distance alone.
 Missing names and references are `null`. `way_type` is the OBF highway
 tag of the segment entered. For unnamed turns, `toward_street_name`
 can identify the next named street on the route without naming the
