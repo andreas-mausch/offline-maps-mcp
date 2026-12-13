@@ -2,6 +2,7 @@ use crate::filters::TypeFilters;
 use crate::poi::{Value, fields};
 use crate::routing::{Coordinates, RoadRoute};
 use anyhow::Result;
+use std::collections::{BTreeMap, BTreeSet};
 
 const MAX_ENDPOINT_METERS: f64 = 800.0;
 const MAX_TRANSFER_METERS: f64 = 150.0;
@@ -23,6 +24,69 @@ impl Line {
     pub fn mode(&self) -> Option<&str> {
         self.mode.as_deref()
     }
+
+    fn direction(&self) -> Option<&str> {
+        self.stops
+            .last()
+            .map(|stop| stop.name.as_str())
+            .filter(|name| !name.is_empty())
+    }
+}
+
+#[derive(serde::Serialize, schemars::JsonSchema)]
+pub struct StopHit {
+    name: String,
+    lat: f64,
+    lon: f64,
+    lines: BTreeSet<StopLine>,
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord, serde::Serialize, schemars::JsonSchema)]
+struct StopLine {
+    line: String,
+    /// Exact OBF route type, if available.
+    mode: Option<String>,
+    /// Name of the last mapped stop in this route variant, if available.
+    direction: Option<String>,
+    /// This is the last mapped stop for this variant, not an onward ride.
+    terminates_here: bool,
+}
+
+pub fn nearby_stops(
+    lines: &[Line],
+    center: Coordinates,
+    radius_m: f64,
+    filters: &TypeFilters,
+) -> Vec<crate::Nearby<StopHit>> {
+    let mut hits = BTreeMap::new();
+    for line in lines.iter().filter(|line| filters.allows(line.mode())) {
+        for (index, stop) in line.stops.iter().enumerate() {
+            let distance_m = gap(center, stop.point());
+            if distance_m > radius_m {
+                continue;
+            }
+            // Do not infer which separately mapped platforms form a station.
+            let key = (stop.name.as_str(), stop.lat.to_bits(), stop.lon.to_bits());
+            let hit = hits.entry(key).or_insert_with(|| crate::Nearby {
+                place: StopHit {
+                    name: stop.name.clone(),
+                    lat: stop.lat,
+                    lon: stop.lon,
+                    lines: BTreeSet::new(),
+                },
+                distance_m,
+            });
+            hit.place.lines.insert(StopLine {
+                line: line.reference.clone(),
+                mode: line.mode.clone(),
+                direction: line.direction().map(str::to_owned),
+                terminates_here: index + 1 == line.stops.len(),
+            });
+        }
+    }
+    let mut hits: Vec<_> = hits.into_values().collect();
+    hits.sort_by(|a, b| a.distance_m.total_cmp(&b.distance_m));
+    hits
 }
 
 #[derive(serde::Serialize, schemars::JsonSchema)]
@@ -330,7 +394,7 @@ pub fn itineraries(
                     let line = &lines[l];
                     legs.push(Leg::Ride {
                         line: line.reference.clone(),
-                        direction: line.stops.last().unwrap().name.clone(),
+                        direction: line.direction().unwrap_or_default().to_owned(),
                         board: line.stops[board].name.clone(),
                         alight: line.stops[exit].name.clone(),
                         from: line.stops[board].point(),
@@ -471,6 +535,60 @@ pub fn read_section(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lists_only_nearby_stops_and_groups_matching_lines() {
+        let line = |reference: &str, mode: &str, stops: &[(&str, f64)]| Line {
+            reference: reference.into(),
+            mode: Some(mode.into()),
+            stops: stops
+                .iter()
+                .map(|&(name, lon)| Stop {
+                    name: name.into(),
+                    lat: 53.0,
+                    lon,
+                })
+                .collect(),
+        };
+        let lines = [
+            line("U3", "subway", &[("Station", 9.001), ("Park", 9.1)]),
+            line("10", "bus", &[("Station", 9.0), ("East", 9.1)]),
+            line("10", "bus", &[("Station", 9.0), ("East", 9.1)]),
+            line("10", "bus", &[("Station", 9.0), ("West", 8.9)]),
+            line("10", "bus", &[("West", 8.9), ("Station", 9.0)]),
+        ];
+        let hits = nearby_stops(&lines, (53.0, 9.0), 100.0, &TypeFilters::default());
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].distance_m, 0.0);
+        assert_eq!(hits[0].place.name, "Station");
+        assert_eq!(hits[1].place.name, "Station");
+        assert!(hits[1].distance_m > 0.0);
+        assert_eq!(
+            hits[0]
+                .place
+                .lines
+                .iter()
+                .map(|line| (
+                    line.line.as_str(),
+                    line.direction.as_deref(),
+                    line.terminates_here
+                ))
+                .collect::<Vec<_>>(),
+            [
+                ("10", Some("East"), false),
+                ("10", Some("Station"), true),
+                ("10", Some("West"), false)
+            ]
+        );
+        let filters = TypeFilters {
+            exclude: vec!["bus".into()],
+            ..Default::default()
+        };
+        let hits = nearby_stops(&lines, (53.0, 9.0), 100.0, &filters);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].place.lines.first().unwrap().line, "U3");
+        assert!(nearby_stops(&lines, (53.0, 9.0), 1.0, &filters).is_empty());
+    }
 
     #[test]
     fn finds_a_route_requiring_two_transfers() {

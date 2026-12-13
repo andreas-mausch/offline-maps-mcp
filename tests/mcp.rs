@@ -5,6 +5,47 @@ use std::{
 
 #[test]
 #[ignore = "requires the local Hamburg standard map"]
+fn hamburg_nearby_transit_borgweg() {
+    let path = std::env::var_os("HAMBURG_OBF").expect("set HAMBURG_OBF");
+    let result = call(
+        path.as_ref(),
+        "nearby_transit",
+        r#"{"lat":53.5928,"lon":10.0167,"radius_m":500,"filters":{"include":["subway"]},"limit":1}"#,
+    );
+    let hits = result["hits"].as_array().unwrap();
+    assert_eq!(hits.len(), 1, "{result}");
+    assert_eq!(hits[0]["name"], "Borgweg (Stadtpark)");
+    assert!(hits[0]["distance_m"].as_f64().unwrap() <= 500.0);
+    let lines = hits[0]["lines"].as_array().unwrap();
+    assert!(lines.iter().any(|line| {
+        line["line"] == "U3"
+            && line["direction"]
+                .as_str()
+                .is_some_and(|name| !name.is_empty())
+            && line["terminates_here"] == false
+    }));
+    assert!(lines.iter().all(|line| line["mode"] == "subway"));
+
+    let result = call(
+        path.as_ref(),
+        "nearby_transit",
+        r#"{"lat":53.59733134361219,"lon":10.00880241394043,"radius_m":500}"#,
+    );
+    assert!(
+        result["hits"].as_array().unwrap().iter().any(|hit| {
+            hit["name"] == "Stadtpark (Planetarium)"
+                && hit["lines"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|line| line["line"] == "179" && line["mode"] == "bus")
+        }),
+        "{result}"
+    );
+}
+
+#[test]
+#[ignore = "requires the local Hamburg standard map"]
 fn hamburg_transit_planetarium_to_elbphilharmonie() {
     let path = std::env::var_os("HAMBURG_OBF").expect("set HAMBURG_OBF");
     let response = route(

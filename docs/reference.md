@@ -63,7 +63,7 @@ the OBF header, not the filesystem, and does not guarantee data freshness.
 
 ## MCP tool reference
 
-All seven tools advertise an `outputSchema` and return `structuredContent`.
+All tools advertise an `outputSchema` and return `structuredContent`.
 The text block contains the same data serialized as JSON for clients that
 only read text blocks. The local transport remains MCP over stdio.
 
@@ -90,6 +90,8 @@ cap total process memory or memory used by active queries. Global POI and
 Wikipedia scans bypass the cache so they do not evict local tiles.
 - `search_addresses`, `search_pois`, and `nearby_pois`: `hits` is an
   array, empty when there are no matches. Nearby hits include `distance_m`.
+- `nearby_transit`: `hits` contains nearby mapped stops with their lines and
+  directions. See [Nearby public transport](#nearby-public-transport).
 - `reverse_geocode`: `hit` is an address with `distance_m`, or `null`.
 
 Address hits expose `street` (the original OBF street name, including any
@@ -99,16 +101,17 @@ the parent group in the OBF address index, not the postal locality.
 - `search_wiki`: `hit` contains `name`, `language`, and `html`, or is `null`.
 - `route`: see the road, transit, and no-route results below.
 
-| Tool                | Required arguments                             | Optional arguments |
-| ------------------- | ---------------------------------------------- | ------------------ |
-| `list_maps`         | `details` (optional, defaults to `false`)      | None               |
-| `search_addresses`  | `query` (street and house number)              | None               |
-| `reverse_geocode`   | `lat`, `lon`, `radius_m`                        | None               |
-| `search_pois`        | `query` (name substring or exact subtype)       | None               |
-| `search_pois_by_name`| `query` (name words or prefixes)                | None               |
-| `nearby_pois`        | `lat`, `lon`, `radius_m`                        | `subtypes`, `limit` |
-| `search_wiki`       | `query` (place name), `language` (e.g. `de`)    | None               |
-| `route`             | `start_lat`, `start_lon`, `end_lat`, `end_lon`  | `profile`, `include_geometry`, `filters` |
+| Tool                  | Required arguments                              | Optional arguments                       |
+| --------------------- | ----------------------------------------------- | ---------------------------------------- |
+| `list_maps`           | None                                            | `details` (defaults to `false`)          |
+| `search_addresses`    | `query` (street and house number)               | None                                     |
+| `reverse_geocode`     | `lat`, `lon`, `radius_m`                        | None                                     |
+| `search_pois`         | `query` (name substring or exact subtype)       | None                                     |
+| `search_pois_by_name` | `query` (name words or prefixes)                | None                                     |
+| `nearby_pois`         | `lat`, `lon`, `radius_m`                        | `subtypes`, `limit`                      |
+| `nearby_transit`      | `lat`, `lon`, `radius_m`                        | `filters`, `limit`                       |
+| `search_wiki`         | `query` (place name), `language` (e.g. `de`)    | None                                     |
+| `route`               | `start_lat`, `start_lon`, `end_lat`, `end_lon`  | `profile`, `include_geometry`, `filters` |
 
 - Coordinates are numbers in decimal degrees: latitude from −90 to 90,
   longitude from −180 to 180 (inclusive).
@@ -118,6 +121,27 @@ the parent group in the OBF address index, not the postal locality.
   as `cafe` for `subtype`.
 - `profile` defaults to `car`. The accepted values are `car`, `bicycle`,
   `foot`, and `transit`.
+
+### Nearby public transport
+
+For example, call `nearby_transit` with
+`{"lat":53.5928,"lon":10.0167,"radius_m":500}` to find mapped lines near
+Borgweg in Hamburg. No destination is required. Hits contain `name`, `lat`,
+`lon`, straight-line `distance_m`, and `lines`. Stops with exactly the same
+name and coordinates are grouped; separate platforms may appear as separate
+hits. Results are nearest first. `limit` defaults to 30 stops, not 30 lines.
+
+Each line entry contains the line reference (`line`), OBF route type (`mode`),
+and name of the last mapped stop in the route variant (`direction`). `mode`
+and `direction` are `null` if unavailable. `terminates_here` flags variants
+whose last mapped stop is this hit. Results show mapped service only, not
+boarding rules, timetables, or live departures. `hits` is empty when no
+matching mapped stops are found.
+
+Use `filters`, for example `{"include":["bus"]}`, to restrict the line
+entries to specific OBF transit types. A stop is included only if at least
+one line matches. The lookup uses the same lazily loaded OBF transit data
+as routing; it does not load the road graph.
 
 ### Route type filters
 

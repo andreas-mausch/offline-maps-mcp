@@ -17,6 +17,8 @@ works offline depends on the client and model you use.
   pair of coordinates.
 - **Place search:** Find places by name or within a radius. Filter nearby
   results by type, such as cafés or pharmacies.
+- **Nearby public transport:** Find mapped stops and the lines and directions
+  serving them, without specifying a destination.
 - **Experimental routing:** Plan routes by car, by bike, on foot, or by
   public transport (without timetables).
 - **Offline Wikipedia:** Look up articles from a regional `.wiki.obf` map.
@@ -65,13 +67,14 @@ Pick landmarks in a region you've loaded. For example, with the Hamburg maps:
 
 - “Find Englische Planke 1, the address of St. Michael’s Church (the Michel).”
 - “Which cafés are within 500 metres of the Michel?”
+- “Which bus and train lines stop within 500 metres of the Michel?”
 - “Find a walking route from the Michel to Hamburg City Hall.”
 - “Summarize the German Wikipedia article about the Michel from the local map.” *(Requires the wiki map.)*
 
 ## What to expect
 
 - **Coverage comes from your maps.** The server is not tied to Hamburg. Results depend on the data in the maps you load. Hamburg is used for integration tests; other regions may vary in coverage.
-- **Public transport without timetables.** Results show possible rides and mapped walks to, between, and from stops, not departure or arrival times.
+- **Public transport without timetables.** Nearby results show mapped service, not live departures. Routing shows possible rides and mapped walks to, between, and from stops, not departure or arrival times.
 
 > [!WARNING]
 > Routing is experimental. The router can miss turns and does not enforce

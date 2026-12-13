@@ -365,6 +365,19 @@ fn deferred<T>(
         .map_err(|e| rmcp::ErrorData::internal_error(format!("{e:#}"), None))
 }
 
+fn validate_route_types(
+    filters: &filters::TypeFilters,
+    types: &std::collections::BTreeSet<String>,
+) -> Result<(), rmcp::ErrorData> {
+    if let Some(value) = filters.values().find(|value| !types.contains(*value)) {
+        return Err(rmcp::ErrorData::invalid_params(
+            format!("Unknown route type {value:?}; call list_maps with details: true"),
+            None,
+        ));
+    }
+    Ok(())
+}
+
 #[tool_router]
 impl MapServer {
     #[tool(
@@ -411,16 +424,8 @@ impl MapServer {
         } else {
             None
         };
-        if let Some(value) = q
-            .filters
-            .iter()
-            .flat_map(|filter| filter.values())
-            .find(|v| types.is_some_and(|types| !types.contains(*v)))
-        {
-            return Err(rmcp::ErrorData::invalid_params(
-                format!("Unknown route type {value:?}; call list_maps with details: true"),
-                None,
-            ));
+        if let (Some(filters), Some(types)) = (&q.filters, types) {
+            validate_route_types(filters, types)?;
         }
         let legacy_used = q.transit_modes.is_some();
         let filters = q.filters.unwrap_or(filters::TypeFilters {
@@ -722,24 +727,35 @@ impl MapServer {
             NearbyQuery,
         >,
     ) -> Result<Json<Hits<Nearby<PoiHit>>>, rmcp::ErrorData> {
-        if !(-90.0..=90.0).contains(&q.lat)
-            || !(-180.0..=180.0).contains(&q.lon)
-            || !q.radius_m.is_finite()
-            || q.radius_m <= 0.0
-        {
+        validate_radius(q.lat, q.lon, q.radius_m)?;
+        if q.subtypes.iter().any(|s| s.trim().is_empty()) {
             return Err(rmcp::ErrorData::invalid_params(
-                "Expected valid coordinates and a positive radius",
+                "Expected nonempty subtype names",
                 None,
             ));
         }
-        if q.subtypes.iter().any(|s| s.trim().is_empty()) || q.limit == Some(0) {
-            return Err(rmcp::ErrorData::invalid_params(
-                "Expected nonempty subtype names and a positive limit",
-                None,
-            ));
-        }
+        let limit = nearby_limit(q.limit)?;
         let mut hits = self.collect_nearby_pois(q.lat, q.lon, q.radius_m, &q.subtypes)?;
-        hits.truncate(q.limit.unwrap_or(30));
+        hits.truncate(limit);
+        Ok(Json(Hits { hits }))
+    }
+
+    #[tool(
+        description = "List nearby public transport stops and the offline mapped lines and directions serving them, nearest first. No destination, timetable, or live service data."
+    )]
+    fn nearby_transit(
+        &self,
+        rmcp::handler::server::wrapper::Parameters(q): rmcp::handler::server::wrapper::Parameters<
+            NearbyTransitQuery,
+        >,
+    ) -> Result<Json<Hits<Nearby<transit::StopHit>>>, rmcp::ErrorData> {
+        validate_radius(q.lat, q.lon, q.radius_m)?;
+        let limit = nearby_limit(q.limit)?;
+        let transit = deferred(&self.transit, || load_transit(&self.maps, true))?;
+        validate_route_types(&q.filters, &transit.modes)?;
+        let mut hits =
+            transit::nearby_stops(&transit.lines, (q.lat, q.lon), q.radius_m, &q.filters);
+        hits.truncate(limit);
         Ok(Json(Hits { hits }))
     }
 
@@ -960,6 +976,44 @@ struct NearbyQuery {
     /// Maximum number of nearest hits. Defaults to 30.
     #[schemars(range(min = 1))]
     limit: Option<usize>,
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct NearbyTransitQuery {
+    lat: f64,
+    lon: f64,
+    radius_m: f64,
+    /// Maximum number of nearest stops. Defaults to 30.
+    #[schemars(range(min = 1))]
+    limit: Option<usize>,
+    /// Exact OBF transit route type filters. See list_maps.route_types.transit.
+    #[serde(default)]
+    filters: filters::TypeFilters,
+}
+
+fn validate_radius(lat: f64, lon: f64, radius_m: f64) -> Result<(), rmcp::ErrorData> {
+    if !(-90.0..=90.0).contains(&lat)
+        || !(-180.0..=180.0).contains(&lon)
+        || !radius_m.is_finite()
+        || radius_m <= 0.0
+    {
+        return Err(rmcp::ErrorData::invalid_params(
+            "Expected valid coordinates and a positive radius",
+            None,
+        ));
+    }
+    Ok(())
+}
+
+fn nearby_limit(limit: Option<usize>) -> Result<usize, rmcp::ErrorData> {
+    match limit {
+        Some(0) => Err(rmcp::ErrorData::invalid_params(
+            "Expected a positive limit",
+            None,
+        )),
+        limit => Ok(limit.unwrap_or(30)),
+    }
 }
 
 #[derive(serde::Deserialize, schemars::JsonSchema)]
