@@ -12,6 +12,24 @@ and your OsmAnd maps. No API key or extra map service required.
 Map queries stay local to the server. Whether your AI assistant itself
 works offline depends on the client and model you use.
 
+## Why I built this
+
+I couldn't find an OpenStreetMap MCP server that met all my requirements:
+
+- Answers map queries without internet access.
+- Runs without a separate service, such as a database server.
+- Reads freely downloadable map files directly after extraction.
+- Requires no manual preprocessing or indexing.
+
+Here's why I chose OsmAnd's `.obf` format:
+
+- **OsmAnd (`.obf`):** Standard regional maps already contain search indexes
+  and data prepared for routing.
+- **Raw OpenStreetMap extracts (`.osm.pbf`):** They don't include ready-to-use
+  search indexes or routing graphs.
+- **CoMaps (`.mwm`):** The source code is public, but I couldn't find a
+  standalone specification for the map format.
+
 ## Quick start
 
 1. **Get a map.** Choose a standard map for your region from the [OsmAnd downloads](https://osmand.net/get_indexes) and unzip it to get an `.obf` file.
