@@ -175,7 +175,7 @@ struct MapServer {
     poi_cache: poi::TileCache,
     maps: Vec<MapFile>,
     reverse_index: Deferred<Vec<Vec<address::StreetIndexRef>>>,
-    routing_sections: Deferred<Vec<(usize, u64, u64, routing::Coverage)>>,
+    routing_sections: Deferred<Vec<(usize, routing::Section)>>,
     transit: Deferred<TransitData>,
 }
 
@@ -246,11 +246,10 @@ impl MapServer {
                     for &(_, offset, size) in routing {
                         sections.push((
                             index,
-                            offset,
-                            size,
-                            routing::coverage(&mut reader, offset, size).with_context(|| {
-                                format!("cannot read routing bounds in {}", map.path.display())
-                            })?,
+                            routing::Section::read(&mut reader, offset, size, |_, _| Ok(()))
+                                .with_context(|| {
+                                    format!("cannot read routing bounds in {}", map.path.display())
+                                })?,
                         ));
                     }
                 }
@@ -258,13 +257,11 @@ impl MapServer {
             })
             .as_ref()
             .map_err(|e| anyhow::anyhow!("{e:#}"))?;
-        for &(index, offset, size, ref coverage) in sections {
-            if coverage.intersects(area) {
+        for &(index, ref section) in sections {
+            if section.intersects(area) {
                 let map = &self.maps[index];
-                routing::inspect(
+                section.decode(
                     &mut obf::Reader::new(std::fs::File::open(&map.path)?)?,
-                    offset,
-                    size,
                     &mut graphs,
                     Some(area),
                 )?;

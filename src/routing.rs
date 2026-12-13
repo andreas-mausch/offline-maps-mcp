@@ -2,9 +2,10 @@ use crate::poi::{Field, Value, bytes, fields, next, signed};
 use anyhow::{Result, ensure};
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
-use std::sync::Arc;
+use std::ops::Range;
+use std::sync::{Arc, OnceLock};
 
-type Rules<'a> = HashMap<u64, (&'a str, &'a str)>;
+type Rules = HashMap<u64, (Box<str>, Box<str>)>;
 
 // Field numbers from the OsmAnd OBF routing schema.
 mod field {
@@ -34,11 +35,13 @@ mod field {
 
 const COORDINATE_SHIFT: u32 = 4;
 
-fn read_rules(records: &[Vec<u8>]) -> Result<Rules<'_>> {
+fn read_rules(input: &mut (impl Read + Seek), refs: &[(u64, u64)]) -> Result<Rules> {
     let mut rules = HashMap::new();
-    for (next_id, rule) in (1..).zip(records) {
+    for (next_id, &(pos, size)) in (1..).zip(refs) {
+        input.seek(SeekFrom::Start(pos))?;
+        let rule = bytes(input, size)?;
         let (mut id, mut tag, mut value) = (next_id, "", "");
-        for field in fields(rule) {
+        for field in fields(&rule) {
             match field? {
                 (field::RULE_TAG, Value::Bytes(s)) => tag = std::str::from_utf8(s)?,
                 (field::RULE_VALUE, Value::Bytes(s)) => value = std::str::from_utf8(s)?,
@@ -46,7 +49,7 @@ fn read_rules(records: &[Vec<u8>]) -> Result<Rules<'_>> {
                 _ => {}
             }
         }
-        rules.insert(id, (tag, value));
+        rules.insert(id, (tag.into(), value.into()));
     }
     Ok(rules)
 }
@@ -60,69 +63,15 @@ pub fn inspect(
     area: Option<(Point, Point)>,
 ) -> Result<(usize, usize, usize)> {
     let mut blocks = 0;
-    let mut roads = 0;
     let mut restrictions = 0;
-    let end = start + size;
-    let mut rule_refs = Vec::new();
-    let mut roots = Vec::new();
-    input.seek(SeekFrom::Start(start))?;
-    while let Some((field, value)) = next(input, end, None)? {
-        if let Field::Block(pos, size) = value {
-            match field {
-                field::INDEX_RULE => rule_refs.push((pos, size)),
-                field::INDEX_ROOT_BOX => roots.push(pos..pos + size),
-                field::INDEX_ENCODED_BLOCK if graph.profile.is_none() => {
-                    blocks += 1;
-                    restrictions += count_restrictions(&bytes(input, size)?)?;
-                }
-                _ => {}
-            }
-            input.seek(SeekFrom::Start(pos + size))?;
+    let section = Section::read(input, start, size, |input, size| {
+        if graph.profile.is_none() {
+            blocks += 1;
+            restrictions += count_restrictions(&bytes(input, size)?)?;
         }
-    }
-    // Read the rule table only when a routing block needs decoding.
-    let records = std::cell::OnceCell::new();
-    let mut rules = None;
-    for root in roots {
-        input.seek(SeekFrom::Start(root.start))?;
-        tree(
-            input,
-            root,
-            end,
-            Bounds::default(),
-            0,
-            area,
-            &mut |input, block| {
-                if let Some((lo, hi)) = area {
-                    let b = block.bounds;
-                    if b.left - 16 > i64::from(hi.0)
-                        || b.right + 16 < i64::from(lo.0)
-                        || b.top - 16 > i64::from(hi.1)
-                        || b.bottom + 16 < i64::from(lo.1)
-                    {
-                        return Ok(());
-                    }
-                }
-                if rules.is_none() {
-                    let mut loaded = Vec::with_capacity(rule_refs.len());
-                    for &(pos, size) in &rule_refs {
-                        input.seek(SeekFrom::Start(pos))?;
-                        loaded.push(bytes(input, size)?);
-                    }
-                    let records = records.get_or_init(|| loaded);
-                    rules = Some(read_rules(records)?);
-                }
-                roads += decode_block(
-                    &block.read(input, end)?,
-                    (block.bounds.left, block.bounds.top),
-                    rules.as_ref().unwrap(),
-                    graph,
-                )?;
-                Ok(())
-            },
-        )?;
-    }
-    Ok((blocks, roads, restrictions))
+        Ok(())
+    })?;
+    Ok((blocks, section.decode(input, graph, area)?, restrictions))
 }
 
 fn count_restrictions(block: &[u8]) -> Result<usize> {
@@ -1093,14 +1042,6 @@ struct Bounds {
     bottom: i64,
 }
 
-pub struct Coverage(Vec<Bounds>);
-
-impl Coverage {
-    pub fn intersects(&self, area: (Point, Point)) -> bool {
-        self.0.iter().any(|b| b.intersects(area))
-    }
-}
-
 impl Bounds {
     fn intersects(&self, (lo, hi): (Point, Point)) -> bool {
         self.left - 16 <= i64::from(hi.0)
@@ -1110,18 +1051,88 @@ impl Bounds {
     }
 }
 
-pub fn coverage(input: &mut (impl Read + Seek), start: u64, size: u64) -> Result<Coverage> {
-    let mut roots = Vec::new();
-    input.seek(SeekFrom::Start(start))?;
-    while let Some((field, value)) = next(input, start + size, None)? {
-        if let Field::Block(pos, len) = value {
-            if field == field::INDEX_ROOT_BOX {
-                roots.push(box_header(input, pos + len, Bounds::default())?.0);
+/// Section directory shared across tile loads. Road payloads are still read on demand.
+pub struct Section {
+    end: u64,
+    roots: Vec<(Range<u64>, Bounds)>,
+    rule_refs: Vec<(u64, u64)>,
+    rules: OnceLock<Result<Rules>>,
+}
+
+impl Section {
+    pub fn read<R: Read + Seek>(
+        input: &mut R,
+        start: u64,
+        size: u64,
+        mut encoded_block: impl FnMut(&mut R, u64) -> Result<()>,
+    ) -> Result<Self> {
+        let end = start + size;
+        let mut roots = Vec::new();
+        let mut rule_refs = Vec::new();
+        input.seek(SeekFrom::Start(start))?;
+        while let Some((field, value)) = next(input, end, None)? {
+            if let Field::Block(pos, size) = value {
+                match field {
+                    field::INDEX_RULE => rule_refs.push((pos, size)),
+                    field::INDEX_ROOT_BOX => roots.push((
+                        pos..pos + size,
+                        box_header(input, pos + size, Bounds::default())?.0,
+                    )),
+                    field::INDEX_ENCODED_BLOCK => encoded_block(input, size)?,
+                    _ => {}
+                }
+                input.seek(SeekFrom::Start(pos + size))?;
             }
-            input.seek(SeekFrom::Start(pos + len))?;
         }
+        Ok(Self {
+            end,
+            roots,
+            rule_refs,
+            rules: OnceLock::new(),
+        })
     }
-    Ok(Coverage(roots))
+
+    pub fn intersects(&self, area: (Point, Point)) -> bool {
+        self.roots.iter().any(|(_, bounds)| bounds.intersects(area))
+    }
+
+    pub fn decode(
+        &self,
+        input: &mut (impl Read + Seek),
+        graph: &mut Graphs,
+        area: Option<(Point, Point)>,
+    ) -> Result<usize> {
+        let mut roads = 0;
+        for (root, bounds) in &self.roots {
+            if area.is_some_and(|area| !bounds.intersects(area)) {
+                continue;
+            }
+            input.seek(SeekFrom::Start(root.start))?;
+            tree(
+                input,
+                root.clone(),
+                self.end,
+                Bounds::default(),
+                0,
+                area,
+                &mut |input, block| {
+                    let rules = self
+                        .rules
+                        .get_or_init(|| read_rules(input, &self.rule_refs))
+                        .as_ref()
+                        .map_err(|e| anyhow::anyhow!("{e:#}"))?;
+                    roads += decode_block(
+                        &block.read(input, self.end)?,
+                        (block.bounds.left, block.bounds.top),
+                        rules,
+                        graph,
+                    )?;
+                    Ok(())
+                },
+            )?;
+        }
+        Ok(roads)
+    }
 }
 
 struct DataBlockRef {
@@ -1201,7 +1212,7 @@ fn box_header(
 fn decode_block(
     block: &[u8],
     (x, y): (i64, i64),
-    rules: &Rules<'_>,
+    rules: &Rules,
     graph: &mut Graphs,
 ) -> Result<usize> {
     let mut roads = 0;
@@ -1231,7 +1242,7 @@ fn decode_block(
                             let id = crate::obf::varint(&mut names)?;
                             let index = usize::try_from(crate::obf::varint(&mut names)?)?;
                             let text = strings.get(index).filter(|s| !s.is_empty());
-                            match rules.get(&id).map(|rule| rule.0) {
+                            match rules.get(&id).map(|rule| rule.0.as_ref()) {
                                 Some("name") => name = text,
                                 Some("ref") => reference = text,
                                 _ => {}
@@ -1248,7 +1259,10 @@ fn decode_block(
                     (field::ROAD_TYPES, Value::Bytes(mut types)) => {
                         while !types.is_empty() {
                             let id = crate::obf::varint(&mut types)?;
-                            match rules.get(&id).copied() {
+                            match rules
+                                .get(&id)
+                                .map(|(tag, value)| (tag.as_ref(), value.as_ref()))
+                            {
                                 Some(("highway", value)) => highway = value,
                                 Some(("access", value)) => access[0] = Some(value),
                                 Some(("vehicle", value)) => access[1] = Some(value),
@@ -1368,9 +1382,35 @@ mod tests {
     }
 
     #[test]
+    fn reuses_section_rules_but_reads_road_payloads_on_demand() {
+        let mut data = vec![
+            18, 22, 26, 7, b'h', b'i', b'g', b'h', b'w', b'a', b'y', 42, 11, b'r', b'e', b's',
+            b'i', b'd', b'e', b'n', b't', b'i', b'a', b'l',
+            // Root box points to the length prefix following the block tag.
+            30, 0, 0, 0, 5, 46, 0, 0, 0, 6, 122, 11, 50, 9, 10, 4, 0, 0, 2, 0, 58, 1, 1,
+        ];
+        let size = data.len() as u64;
+        let mut input = std::io::Cursor::new(&mut data);
+        let section = Section::read(&mut input, 0, size, |_, _| Ok(())).unwrap();
+        let mut graphs = Graphs::for_profile(Profile::Car);
+        assert!(section.intersects(((0, 0), (16, 16))));
+        assert_eq!(section.decode(&mut input, &mut graphs, None).unwrap(), 1);
+        assert!(graphs.car.edges.contains_key(&(0, 0)));
+
+        // The next load reads fresh road bytes, but no longer reads the rules.
+        input.get_mut()[2] = 0;
+        let mut graphs = Graphs::for_profile(Profile::Car);
+        assert_eq!(section.decode(&mut input, &mut graphs, None).unwrap(), 1);
+        assert!(graphs.car.edges.contains_key(&(0, 0)));
+        *input.get_mut().last_mut().unwrap() = 2;
+        let mut graphs = Graphs::for_profile(Profile::Car);
+        assert_eq!(section.decode(&mut input, &mut graphs, None).unwrap(), 0);
+    }
+
+    #[test]
     fn decodes_a_data_block_without_its_routing_tree() {
         let mut graphs = Graphs::for_profile(Profile::Car);
-        let rules = HashMap::from([(1, ("highway", "residential"))]);
+        let rules = HashMap::from([(1, ("highway".into(), "residential".into()))]);
         // One road with two delta-encoded points and one type ID.
         let block = [50, 9, 10, 4, 0, 0, 2, 0, 58, 1, 1];
         assert_eq!(

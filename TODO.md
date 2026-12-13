@@ -9,6 +9,7 @@
 
 ## Done
 
+- 2026-12-13: Reuse OBF routing section directories and rule tables across tile loads.
 - 2026-12-13: List nearby public transport stops and mapped lines via MCP.
 - 2026-12-12: Add foot-graph access, transfers, and egress to transit routes.
 

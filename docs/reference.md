@@ -201,6 +201,9 @@ exact subtype matches; that tool still scans POI sections.
 supplied endpoints. The car profile minimizes estimated driving time
 using speeds by road class. It does not use posted speed limits, traffic,
 or delays at intersections. Bicycle and foot still minimize distance.
+The server reuses the OBF routing section directory and rule tables across
+requests. Road blocks are still decoded on demand to build routing tiles.
+
 The `list_maps` response reports `hh_routing_sections` per map. These
 OsmAnd indexes contain shortcuts for specific profile variants and map
 editions. The router does not use them: their costs and admissible roads
