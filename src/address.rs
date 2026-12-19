@@ -132,8 +132,9 @@ pub fn find_streets(
                                         (5, Field::Number(n)) if kind == 4 => {
                                             street = bucket.checked_sub(n)
                                         }
-                                        (6, Field::Number(n)) if let Some(street) = street => {
-                                            if let Some(city) = bucket.checked_sub(n)
+                                        (6, Field::Number(n)) => {
+                                            if let Some(street) = street
+                                                && let Some(city) = bucket.checked_sub(n)
                                                 && (start..pos).contains(&street)
                                                 && (start..pos).contains(&city)
                                             {
