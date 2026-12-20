@@ -509,15 +509,17 @@ impl MapServer {
         let mut find = |block: &[poi::Poi], exact_only: bool| {
             for p in block {
                 let name = p.name.to_lowercase();
-                if (name == query || (!exact_only && name.contains(&query)))
-                    && (best.is_none() || name == query)
+                let exact = name == query;
+                // An exact match may replace a partial one; a partial match
+                // only counts while nothing was found yet.
+                if (exact || (!exact_only && name.contains(&query) && best.is_none()))
                     && let Some((language, body)) = p
                         .articles
                         .iter()
                         .find(|(lang, _)| lang.eq_ignore_ascii_case(q.language.trim()))
                 {
                     best = Some((p.name.clone(), language.clone(), body.clone()));
-                    if name == query {
+                    if exact {
                         return ControlFlow::Break(());
                     }
                 }
