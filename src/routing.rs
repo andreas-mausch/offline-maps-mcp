@@ -821,7 +821,9 @@ impl Graph {
                     label: label.clone(),
                 });
             }
-            if !matches!(oneway, "yes" | "1" | "true") && !(oneway.is_empty() && roundabout) {
+            let forward_only =
+                matches!(oneway, "yes" | "1" | "true") || (oneway.is_empty() && roundabout);
+            if !forward_only {
                 self.edges.entry(b).or_default().push(Edge {
                     to: a,
                     label: label.clone(),
